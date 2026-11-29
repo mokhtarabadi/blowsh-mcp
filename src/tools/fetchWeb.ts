@@ -19,8 +19,10 @@ import {
   applyOffset,
   hasReadableText,
   isRenderAbortNotice,
+  isChromeOnlyMarkdown,
 } from "../extract.js";
 import { FetchError, createDeadlineError } from "../errors.js";
+import { USER_AGENT } from "../version.js";
 import {
   detectGuard,
   guardTrailer,
@@ -59,6 +61,8 @@ export interface FetchWebOptions {
 const TYPES = ["plain", "html", "markdown", "pdf"] as const;
 const SETTLE_INTERVAL_MS = 700;
 const SNIFF_TIMEOUT_MS = 5_000;
+/** Budget for the last-resort HEAD status probe on browser-tier renders. */
+const STATUS_PROBE_TIMEOUT_MS = 4_000;
 
 /** Safety cap for non-HTML fast-path responses (10 MB). Prevents OOM on
  *  oversized JSON/text payloads. Responses exceeding this are truncated. */
@@ -107,6 +111,12 @@ export interface EmptyExtractionContext {
   domChars: number;
   /** Renderer branch label (e.g. browsh-markdown, archive-snapshot, stitch). */
   source: string;
+  /**
+   * True only for an unscoped, full-page markdown render. Scoped and collapsed
+   * modes (selector, toc, section, focus, must_contain) deliberately return a
+   * short slice or verdict, so the chrome-only rule must not apply to them.
+   */
+  chromeOnlyEligible?: boolean;
 }
 
 /**
@@ -141,10 +151,55 @@ export function hasUsableExtraction(content: string, type: string): boolean {
  * success body (AGENTS.md guardrail, DESIGN.md error style).
  */
 export function guardEmptyExtraction(content: string, ctx: EmptyExtractionContext): void {
-  if (hasUsableExtraction(content, ctx.type)) return;
-  throw new FetchError(
-    `empty extraction for ${ctx.url} via ${ctx.source} [dom ${ctx.domChars} chars, text ${content.trim().length} chars]`,
-    { url: ctx.url, code: EMPTY_EXTRACTION_CODE }
+  if (!hasUsableExtraction(content, ctx.type)) {
+    throw new FetchError(
+      `empty extraction for ${ctx.url} via ${ctx.source} [dom ${ctx.domChars} chars, text ${content.trim().length} chars]`,
+      { url: ctx.url, code: EMPTY_EXTRACTION_CODE }
+    );
+  }
+  // Chrome-only markdown: a large application shell that yielded a short
+  // banner and little prose. The readability pass "succeeded" in the sense that
+  // it produced text, but the text is navigation, so serving it as the page is
+  // the same silent failure the guard exists to prevent. Only markdown is
+  // measured: `html` is exempt (its payload is markup) and `plain` has no DOM.
+  if (ctx.type === "markdown" && ctx.chromeOnlyEligible === true) {
+    const contentChars = content.trim().length;
+    if (isChromeOnlyMarkdown(content, ctx.domChars)) {
+      throw new FetchError(
+        `empty extraction for ${ctx.url} via ${ctx.source} [dom ${ctx.domChars} chars, text ${contentChars} chars, chrome-only]`,
+        { url: ctx.url, code: EMPTY_EXTRACTION_CODE }
+      );
+    }
+  }
+}
+
+/**
+ * True only for an unscoped, full-page markdown render — the one case where a
+ * short, prose-free body means the readability pass lost the page.
+ *
+ * `toc` returns an outline, `section` a slice, `focus` a relevance-filtered
+ * subset, `must_contain` a MATCH/NO-MATCH verdict, `selector` an explicitly
+ * requested element and `stitch` a multi-part article. All of them are short
+ * by design, so applying the chrome-only rule to them would reject correct
+ * answers.
+ */
+export function chromeOnlyEligible(opts: {
+  type: string;
+  selector?: string;
+  toc?: boolean;
+  section?: string;
+  focus?: string;
+  must_contain?: string;
+  stitch?: boolean;
+}): boolean {
+  return (
+    opts.type === "markdown" &&
+    !opts.selector &&
+    !opts.toc &&
+    !opts.section &&
+    !opts.focus &&
+    !opts.must_contain &&
+    !opts.stitch
   );
 }
 
@@ -155,26 +210,42 @@ interface SniffResult {
 }
 
 /**
- * Lightweight HEAD/GET probe to detect Content-Type before invoking Browsh.
- * Saves 30s of wasted rendering on JSON APIs, plain-text endpoints, and
- * non-HTML error pages. Returns null on network failure (caller falls
- * through to Browsh as before).
+ * Probe the origin for the content type AND the status code.
+ *
+ * The previous version let axios throw on 4xx, so it returned null and the
+ * render never learned that the page was a 404 — a rendered error page became
+ * success content. `validateStatus: () => true` turns a 4xx into data instead
+ * of an exception.
+ *
+ * Returns null ONLY on a transport failure, which is "unknown", not "failed".
  */
-async function sniffContentType(url: string): Promise<SniffResult | null> {
+export async function sniffContentType(url: string): Promise<SniffResult | null> {
   try {
-    // Try HEAD first (cheaper); fall back to GET if server rejects it.
-    let res;
-    try {
-      res = await axios.head(url, { timeout: SNIFF_TIMEOUT_MS, maxRedirects: 5 });
-    } catch {
-      // GET fallback: no maxContentLength (some servers reject HEAD).
-      // The short timeout bounds latency; response body is discarded by caller.
-      res = await axios.get(url, {
-        timeout: SNIFF_TIMEOUT_MS,
-        maxRedirects: 5,
-        responseType: "text",
-        signal: AbortSignal.timeout(SNIFF_TIMEOUT_MS),
-      });
+    // HEAD first: status and headers without downloading the body.
+    let res = await axios.head(url, {
+      timeout: SNIFF_TIMEOUT_MS,
+      maxRedirects: 5,
+      validateStatus: () => true,
+      // A bare axios UA is what makes a WAF answer 403 in the first place.
+      headers: { "User-Agent": USER_AGENT, Accept: "text/html,*/*" },
+    });
+    // Fall back to GET on ANY HEAD error status: a WAF or CDN commonly answers
+    // 403/429 to HEAD while serving GET normally, and trusting that HEAD answer
+    // would fail a page that fetches fine. Keep the HEAD answer only when the
+    // GET is unreachable at transport level.
+    if (res.status >= 400) {
+      try {
+        res = await axios.get(url, {
+          timeout: SNIFF_TIMEOUT_MS,
+          maxRedirects: 5,
+          responseType: "text",
+          validateStatus: () => true,
+          signal: AbortSignal.timeout(SNIFF_TIMEOUT_MS),
+          headers: { "User-Agent": USER_AGENT, Accept: "text/html,*/*" },
+        });
+      } catch {
+        /* keep the HEAD answer */
+      }
     }
     const ct = (res.headers["content-type"] as string ?? "").toLowerCase().split(";")[0].trim();
     return {
@@ -185,6 +256,99 @@ async function sniffContentType(url: string): Promise<SniffResult | null> {
   } catch {
     return null; // network/SSL/DNS failure — let Browsh handle the error
   }
+}
+
+/**
+ * Last-resort status probe for renders that skipped the content-type sniff
+ * (`tier: "2"` or an enhanced-parameter path).
+ *
+ * Tri-state on purpose: a HEAD error status falls back to a GET (a WAF often
+ * answers 403/429 to HEAD while serving GET normally), and only a transport
+ * failure, or a 405/501 that the GET also returns, is "unknown". An unknown
+ * must never fail a legitimate page. Only a real error status fails.
+ */
+export async function probeStatus(url: string): Promise<number | null> {
+  try {
+    await assertSafeUrl(url);
+    const res = await axios.head(url, {
+      timeout: STATUS_PROBE_TIMEOUT_MS,
+      maxRedirects: 5,
+      validateStatus: () => true,
+      signal: AbortSignal.timeout(STATUS_PROBE_TIMEOUT_MS),
+      headers: { "User-Agent": USER_AGENT, Accept: "text/html,*/*" },
+    });
+    let status = res.status;
+    // Same HEAD-vs-GET mismatch as the sniff: a HEAD-only 403 must not fail a
+    // page whose GET succeeds.
+    if (status >= 400) {
+      try {
+        const get = await axios.get(url, {
+          timeout: STATUS_PROBE_TIMEOUT_MS,
+          maxRedirects: 5,
+          responseType: "text",
+          validateStatus: () => true,
+          signal: AbortSignal.timeout(STATUS_PROBE_TIMEOUT_MS),
+          headers: { "User-Agent": USER_AGENT, Accept: "text/html,*/*" },
+        });
+        status = get.status;
+      } catch {
+        /* keep the HEAD answer */
+      }
+    }
+    if (status === 405 || status === 501) return null;
+    return status;
+  } catch {
+    return null;
+  }
+}
+
+const BOT_GUARD_STATUSES = new Set([401, 403, 429]);
+
+/**
+ * Error statuses that usually mean "bot check", not "gone". A WAF or CDN
+ * answers 401/403/429 to a plain HTTP client while serving the real browser
+ * Browsh runs, so hard-failing those would break a page the browser tier
+ * exists to render.
+ *
+ * Pure and exported: the exemption is a contract, so it is asserted directly.
+ * Only a status the browser can actually render HTML for is exempt — a JSON
+ * 403 still fails, as do 404 and every 5xx.
+ */
+export function isRenderableErrorStatus(status: number, willRenderHtml: boolean): boolean {
+  if (status < 400) return false;
+  return willRenderHtml && BOT_GUARD_STATUSES.has(status);
+}
+
+/**
+ * Resolve the real HTTP status before any browser work.
+ *
+ * Browsh renders the BODY of a 404 with HTTP 200, so before its render starts
+ * the status must be known and validated: a 404/5xx page is a failed fetch,
+ * never `ok: true`. The auto tier reuses the content-type sniff; tier 2 (which
+ * skips the sniff by contract) uses a tri-state HEAD probe. Bot-guard statuses
+ * on an HTML response proceed to the browser so `detectGuard` can report them.
+ */
+export async function preflightStatus(opts: FetchWebOptions): Promise<SniffResult | null> {
+  const { url, tier } = opts;
+  const tierMode = tier ?? "auto";
+  if (tierMode === "2") {
+    const status = await probeStatus(url);
+    if (status !== null && status >= 400 && !isRenderableErrorStatus(status, true)) {
+      throw new FetchError(`Request failed with status ${status}`, { statusCode: status, url });
+    }
+    return null;
+  }
+  const sniff = await sniffContentType(url);
+  if (sniff && sniff.status >= 400) {
+    const willRenderHtml = tierMode !== "1" && sniff.isHtml;
+    if (!isRenderableErrorStatus(sniff.status, willRenderHtml)) {
+      throw new FetchError(
+        `HTTP ${sniff.status} from ${url} (Content-Type: ${sniff.contentType})`,
+        { statusCode: sniff.status, url }
+      );
+    }
+  }
+  return sniff;
 }
 
 function validateUrl(url: string): void {
@@ -271,7 +435,7 @@ async function fetchSnapshotByUrl(snapshotUrl: string, timestamp: string): Promi
       maxRedirects: 5,
       responseType: "text",
       maxContentLength: 5 * 1024 * 1024,
-      headers: { "User-Agent": "blowsh-mcp/2.3.2" },
+      headers: { "User-Agent": USER_AGENT },
     });
     const html = String(snapRes.data);
     if (classifySnapshotBody(html.length) !== "hit") {
@@ -435,9 +599,9 @@ function handleSinceLast(url: string, content: string, enabled?: boolean): { con
 
 /**
  * Converts HTML to markdown, retrying once from the full DOM when the
- * readability pass narrowed to an empty shell while the DOM still holds
- * readable text. The retry is the fallback the task file asks for before the
- * exit guard fails a page loudly.
+ * readability pass narrowed to an empty shell OR to chrome only, while the DOM
+ * still holds readable text. The retry is the fallback the task file asks for
+ * before the exit guard fails a page loudly.
  */
 async function convertMarkdownWithRetry(
   sourceHtml: string,
@@ -446,9 +610,11 @@ async function convertMarkdownWithRetry(
   baseLabel: string
 ): Promise<{ markdown: string; source: string }> {
   let markdown = await html2markdownConvert(sourceHtml, { domain: url });
-  if (hasUsableExtraction(markdown, "markdown")) return { markdown, source: baseLabel };
-  // Readability found no text in the narrowed fragment; only a full-DOM retry
-  // is justified when the untouched DOM still carries readable text.
+  const lostContent = (md: string): boolean =>
+    !hasUsableExtraction(md, "markdown") || isChromeOnlyMarkdown(md, fullDom.length);
+  if (!lostContent(markdown)) return { markdown, source: baseLabel };
+  // Readability found no usable text in the narrowed fragment; only a full-DOM
+  // retry is justified when the untouched DOM still carries readable text.
   if (!hasReadableText(fullDom)) return { markdown, source: baseLabel };
   markdown = await html2markdownConvert(fullDom, { domain: url });
   return { markdown, source: `${baseLabel}+full-dom-retry` };
@@ -640,6 +806,32 @@ async function fetchStitchedMarkdown(seedUrl: string, opts: FetchWebOptions, see
 // Public entry - internal logic (deadline wrapper outside)
 // ---------------------------------------------------------------------------
 
+/**
+ * The shared `archive="auto"` rescue: fetch the nearest Wayback snapshot,
+ * render it through the same post-processing as a live page, cache the clean
+ * content under the live key, and apply the same read-side transforms.
+ *
+ * Returns null on a genuine miss (the caller rethrows the original error).
+ * Extracted so the preflight-failure path and the render-failure path cannot
+ * drift apart: gating the preflight outside this rescue silently retired
+ * dead-link resurrection for 404s.
+ */
+async function archiveRescue(key: string, opts: FetchWebOptions): Promise<string | null> {
+  const snap = await fetchWaybackSnapshot(opts.url);
+  if (!snap) return null;
+  const rawProcessed = await processArchiveSnapshot(snap, opts);
+  pageCache.set(key, rawProcessed);
+  let processed = rawProcessed;
+  if (opts.offset) processed = applyOffset(processed, opts.offset);
+  if (opts.links === false) processed = stripLinks(processed);
+  if (opts.media === false) processed = stripMedia(processed);
+  if (opts.since_last) {
+    const handled = handleSinceLast(opts.url, processed, true);
+    processed = handled.content;
+  }
+  return truncate(processed, opts.max_chars);
+}
+
 async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
   const { url, type, selector, max_chars, wait_ms, archive, offset, since_last, links, media } = opts;
   validateUrl(url);
@@ -713,6 +905,22 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
     return truncate(out, max_chars);
   }
 
+  // Status must be known before the browser boots: a 404/5xx page is a failed
+  // fetch, and rendering it would only cost a browser slot before failing.
+  // The failure sits inside the same archive="auto" rescue as the render path:
+  // dead-link resurrection is the most common use of archive=auto, so a
+  // preflight 404 must still reach Wayback.
+  let preflight: SniffResult | null = null;
+  try {
+    preflight = await preflightStatus(opts);
+  } catch (e) {
+    if (archive === "auto" && isHardFailure(e)) {
+      const rescued = await archiveRescue(key, opts);
+      if (rescued !== null) return rescued;
+    }
+    throw e;
+  }
+
   await browshManager.ensureStarted();
 
   // stitch is a multi-page flow — bypass normal render polling
@@ -735,27 +943,19 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
       }
       return truncate(stitched, max_chars);
     } catch (e) {
-      // stitch fallback: if archive=auto and stitch failed hard, try Wayback for seed
+      // Same rescue as every other failure path: one helper, one behaviour, so
+      // links/media/offset handling cannot drift between the stitch flow and
+      // the render flow.
       if (archive === "auto" && isHardFailure(e)) {
-        const snap = await fetchWaybackSnapshot(url);
-        if (snap) {
-          const rawProcessed = await processArchiveSnapshot(snap, opts);
-          pageCache.set(key, rawProcessed);
-          let processed = rawProcessed;
-          if (offset) processed = applyOffset(processed, offset);
-          if (since_last) {
-            const h = handleSinceLast(url, processed, true);
-            processed = h.content;
-          }
-          return truncate(processed, max_chars);
-        }
+        const rescued = await archiveRescue(key, opts);
+        if (rescued !== null) return rescued;
       }
       throw e;
     }
   }
 
   try {
-    const rawRendered = await render(opts);
+    const rawRendered = await render(opts, preflight);
     // Cache clean rendered content BEFORE slicing transforms (offset/since_last/links/media/truncate)
     pageCache.set(key, rawRendered);
     // Slicing/transforms happen on read path after cache retrieval
@@ -770,19 +970,8 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
     return truncate(result, max_chars);
   } catch (e) {
     if (archive === "auto" && isHardFailure(e)) {
-      const snap = await fetchWaybackSnapshot(url);
-      if (snap) {
-        const rawProcessed = await processArchiveSnapshot(snap, opts);
-        pageCache.set(key, rawProcessed);
-        let processed = rawProcessed;
-        if (offset) processed = applyOffset(processed, offset);
-        if (since_last) {
-          const h = handleSinceLast(url, processed, true);
-          processed = h.content;
-        }
-        // archived content is cached under same key with banner so re-fetch is stable (clean stored, sliced on read)
-        return truncate(processed, max_chars);
-      }
+      const rescued = await archiveRescue(key, opts);
+      if (rescued !== null) return rescued;
     }
     throw e;
   }
@@ -877,13 +1066,14 @@ async function processArchiveSnapshot(snap: WaybackSnapshot, opts: FetchWebOptio
     type: opts.type,
     domChars: snap.html.length,
     source: "archive-snapshot",
+    chromeOnlyEligible: chromeOnlyEligible(opts),
   });
   const dateStr = snap.timestamp ? `${snap.timestamp.slice(0, 4)}-${snap.timestamp.slice(4, 6)}-${snap.timestamp.slice(6, 8)}` : snap.timestamp;
   return `> [archive snapshot from ${dateStr} via Wayback Machine — live fetch failed, serving archived copy: ${snap.url}]\n\n${content}`;
 }
 
 /** Renders, polling until stable when wait_ms > 0. */
-async function render(opts: FetchWebOptions): Promise<string> {
+async function render(opts: FetchWebOptions, preflight?: SniffResult | null): Promise<string> {
   const { wait_ms } = opts;
   const deadline = (wait_ms ?? 0) > 0 ? Date.now() + wait_ms! : 0;
 
@@ -891,7 +1081,7 @@ async function render(opts: FetchWebOptions): Promise<string> {
   // Seeded so the loop result is always defined for the guard below.
   let current: RenderResult = { content: "", domChars: 0, source: "unrendered" };
   for (;;) {
-    current = await renderOnce(opts);
+    current = await renderOnce(opts, preflight);
     if (deadline === 0 || Date.now() >= deadline || current.content === previous) break;
     previous = current.content;
     await new Promise((r) => setTimeout(r, SETTLE_INTERVAL_MS));
@@ -904,11 +1094,12 @@ async function render(opts: FetchWebOptions): Promise<string> {
     type: opts.type,
     domChars: current.domChars,
     source: current.source,
+    chromeOnlyEligible: chromeOnlyEligible(opts),
   });
   return current.content;
 }
 
-async function renderOnce(opts: FetchWebOptions): Promise<RenderResult> {
+async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null): Promise<RenderResult> {
   const { url, type, selector, tier } = opts;
 
   // pdf is handled entirely in fetchWeb() before render() is ever called. If
@@ -923,51 +1114,49 @@ async function renderOnce(opts: FetchWebOptions): Promise<RenderResult> {
   const tierMode = tier ?? "auto";
   const needsBrowser = tierMode === "2" || opts.toc || opts.section || opts.focus || opts.must_contain || opts.stitch;
 
-  // Fast path: sniff Content-Type to avoid wasting 30s on non-HTML endpoints.
-  // Skip sniff when tier=2 (force browser) or when enhanced params need full rendering.
-  if (tierMode !== "2" && !needsBrowser) {
-    const sniff = await sniffContentType(url);
-    if (sniff && !sniff.isHtml) {
-      // Non-HTML content: fetch the body directly (no browser needed).
-      if (sniff.status >= 400) {
-        throw new FetchError(
-          `HTTP ${sniff.status} from ${url} (Content-Type: ${sniff.contentType})`,
-          { statusCode: sniff.status, url }
-        );
+  // Status correctness: Browsh renders the BODY of a 404 with HTTP 200, so the
+  // browser path cannot see the real status. The preflight resolved and
+  // validated it before any browser work (and therefore before any cache
+  // write); a 404 page served as `ok: true` is a correctness trap.
+  const sniff: SniffResult | null =
+    preflight !== undefined ? preflight : await preflightStatus(opts);
+
+  // Fast path: non-HTML endpoints return the body directly (no browser needed).
+  // The sniff also covers the status, so this branch never serves an error page
+  // as successful content.
+  if (tierMode !== "2" && !needsBrowser && sniff && !sniff.isHtml) {
+    try {
+      const res = await axios.get(url, {
+        timeout: SNIFF_TIMEOUT_MS,
+        maxRedirects: 5,
+        maxContentLength: NON_HTML_MAX_BYTES,
+        responseType: "text",
+      });
+      let text = String(res.data);
+      if (opts.focus) text = focusFilter(text, opts.focus);
+      if (opts.must_contain) {
+        const probe = probeMustContain(text, opts.must_contain);
+        const excerpts = probe.excerpts.length > 0 ? probe.excerpts.map((e, i) => `${i + 1}. ${e}`).join("\n") : "_(no context)_";
+        return {
+          content: `${probe.verdict} for "${opts.must_contain}" (${url})\n\n${excerpts}`,
+          domChars: text.length,
+          source: "http-direct-probe",
+        };
       }
-      try {
-        const res = await axios.get(url, {
-          timeout: SNIFF_TIMEOUT_MS,
-          maxRedirects: 5,
-          maxContentLength: NON_HTML_MAX_BYTES,
-          responseType: "text",
-        });
-        let text = String(res.data);
-        if (opts.focus) text = focusFilter(text, opts.focus);
-        if (opts.must_contain) {
-          const probe = probeMustContain(text, opts.must_contain);
-          const excerpts = probe.excerpts.length > 0 ? probe.excerpts.map((e, i) => `${i + 1}. ${e}`).join("\n") : "_(no context)_";
-          return {
-            content: `${probe.verdict} for "${opts.must_contain}" (${url})\n\n${excerpts}`,
-            domChars: text.length,
-            source: "http-direct-probe",
-          };
-        }
-        // links/media not relevant for non-HTML (JSON/text)
-        return { content: truncate(text, opts.max_chars), domChars: text.length, source: "http-direct" };
-      } catch (e) {
-        // Axios throws ERR_BAD_RESPONSE when maxContentLength is exceeded.
-        if (axios.isAxiosError(e) && e.code === "ERR_BAD_RESPONSE") {
-          throw new FetchError(
-            `Non-HTML response from ${url} exceeds ${NON_HTML_MAX_BYTES} byte safety cap`,
-            { url }
-          );
-        }
+      // links/media not relevant for non-HTML (JSON/text)
+      return { content: truncate(text, opts.max_chars), domChars: text.length, source: "http-direct" };
+    } catch (e) {
+      // Axios throws ERR_BAD_RESPONSE when maxContentLength is exceeded.
+      if (axios.isAxiosError(e) && e.code === "ERR_BAD_RESPONSE") {
         throw new FetchError(
-          `Failed to fetch non-HTML content from ${url}: ${e instanceof Error ? e.message : String(e)}`,
+          `Non-HTML response from ${url} exceeds ${NON_HTML_MAX_BYTES} byte safety cap`,
           { url }
         );
       }
+      throw new FetchError(
+        `Failed to fetch non-HTML content from ${url}: ${e instanceof Error ? e.message : String(e)}`,
+        { url }
+      );
     }
   }
 
@@ -979,6 +1168,8 @@ async function renderOnce(opts: FetchWebOptions): Promise<RenderResult> {
         maxRedirects: 5,
         responseType: "text",
         maxContentLength: NON_HTML_MAX_BYTES,
+        // Status is data, not an exception, so the failure carries statusCode.
+        validateStatus: () => true,
       });
       if (res.status >= 400) throw new FetchError(`Request failed with status ${res.status}`, { statusCode: res.status, url });
       const ct = String(res.headers["content-type"] ?? "").toLowerCase();

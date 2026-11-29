@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.9.3] - 2026-11-29
+
+### Fixed
+
+- `search_web` no longer charges render-queue wait to the caller's budget. `src/deadline.ts` adds `DeadlineBudget`, a refcounted pause/resume work budget wired to `RenderQueue.acquire` through `QueueWaitHooks`, with a never-paused backstop at `budget + BROWSH_QUEUE_TIMEOUT_MS`. Six parallel searches at `deadline_ms: 6000` no longer fail while queued, and the tier-3 consensus pool renders sequentially so one search holds one queue place. Regression coverage in `tests/deadline-budget-tests.ts`, `tests/render-queue-pause-tests.ts` and `tests/search-timeout-hardening-tests.ts`.
+- The post-expiry cheap search fallback is bounded by ONE total cap, `cheapFallbackSliceMs(budget) = clamp(budget/2, 250, 2000)` ms, instead of two 8 s timeouts running past the deadline: a 1500 ms budget can no longer return after 6.5 s.
+- A browser-tier HTTP 404/5xx is a failed fetch. `sniffContentType` accepts every status instead of throwing, `preflightStatus` resolves and validates the status before the browser boots, and the failure carries `statusCode`; tier 2 uses a tri-state HEAD probe. A bot-guard status (`401|403|429`) on HTML proceeds to the browser so `detectGuard` can report it, and both probes send the packaged `User-Agent`. The check precedes every cache write, so a rendered error page is never `ok: true` or cached as success. Regression coverage in `tests/browser-tier-status-tests.ts`.
+- `crawl_web` map mode is seed-path-scoped. The seed is always the first entry, candidates are ordered by path affinity then depth then sitemap order before the 120 cap, sitemap discovery promotes seed-path entries, and an explicit `max_depth` limits the map to that path depth below the seed (omitted = unlimited). Regression coverage in `tests/crawl-map-scope-tests.ts`.
+- Chrome-only markdown extraction (large DOM, short content, almost no prose) now throws `empty.extraction` after one full-DOM retry instead of returning nav/banner text as `ok: true`. `html` stays exempt and scoped/collapsed markdown modes are exempt via `chromeOnlyEligible`. Regression coverage in `tests/chrome-only-extraction-tests.ts`.
+- `fetch_web_batch` is described as fetching sequentially (it always did; every render shares one browser slot), and the stale `blowsh-mcp/2.3.2` fallback `User-Agent` is replaced by `USER_AGENT` from the new `src/version.ts`, whose `VERSION` is tied to `package.json` by `tests/version-single-source-tests.ts`.
+
+### Added
+
+- `npm run verify` runs the TypeScript build plus every `tests/*.ts` suite.
+
 ## [2.9.2] - 2026-11-26
 
 ### Fixed

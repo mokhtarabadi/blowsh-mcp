@@ -220,7 +220,103 @@ function parseSitemapXml(xml: string): SitemapEntry[] {
   return entries;
 }
 
-async function discoverSitemaps(seedHost: string, cap: number): Promise<{ robots: Robots; entries: SitemapEntry[] }> {
+/** Cap on URLs returned by map mode (sitemap inventory). */
+const CRAWL_MAP_LIMIT = 120;
+
+/**
+ * Safety ceiling while accumulating sitemap entries. Real sitemaps top out in
+ * the tens of thousands; this only stops a pathological file from exhausting
+ * memory, and it is high enough that seed-path prioritisation can still find
+ * the seed's own subtree in a large sitemap.
+ */
+const MAX_SITEMAP_ENTRIES = 20_000;
+
+function parseUrlOrNull(value: string): URL | null {
+  try {
+    return new URL(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The seed's scope. A seed ending in a slash, or in a segment with no file
+ * extension, is a directory and scopes to itself plus a slash. A seed that
+ * looks like a file scopes to its parent directory, because "under a file" is
+ * meaningless.
+ */
+function seedBasePath(seed: URL): string {
+  const path = seed.pathname;
+  if (path.endsWith("/")) return path;
+  const last = path.slice(path.lastIndexOf("/") + 1);
+  if (last.includes(".")) return path.slice(0, path.lastIndexOf("/") + 1) || "/";
+  return `${path}/`;
+}
+
+/**
+ * Affinity tier of a candidate against the seed, higher is closer.
+ * 3 = the seed itself, 2 = under the seed path, 1 = same host elsewhere,
+ * 0 = another host or unparseable.
+ *
+ * Exported for tests. This is what stops a map from being a host inventory
+ * ordered by whatever the sitemap happened to list first.
+ */
+export function pathAffinity(seedUrl: string, candidateUrl: string): number {
+  const seed = parseUrlOrNull(seedUrl);
+  const candidate = parseUrlOrNull(candidateUrl);
+  if (seed === null || candidate === null) return 0;
+  if (candidate.host !== seed.host) return 0;
+  if (candidate.pathname === seed.pathname) return 3;
+  if (candidate.pathname.startsWith(seedBasePath(seed))) return 2;
+  return 1;
+}
+
+/**
+ * How many path segments below the seed path a candidate sits.
+ * The seed itself is 0, `/docs/a` under seed `/docs` is 1. A candidate outside
+ * the seed path returns Number.MAX_SAFE_INTEGER so it sorts last.
+ *
+ * Exported for tests.
+ */
+export function relativePathDepth(seedUrl: string, candidateUrl: string): number {
+  const seed = parseUrlOrNull(seedUrl);
+  const candidate = parseUrlOrNull(candidateUrl);
+  if (seed === null || candidate === null) return Number.MAX_SAFE_INTEGER;
+  if (candidate.pathname === seed.pathname) return 0;
+  const base = seedBasePath(seed);
+  if (!candidate.pathname.startsWith(base)) return Number.MAX_SAFE_INTEGER;
+  return candidate.pathname.slice(base.length).split("/").filter((s) => s.length > 0).length;
+}
+
+/**
+ * Order map-mode candidates for one seed: the seed first, then the closest
+ * paths (affinity, then depth, then original sitemap order), with an optional
+ * path-depth limit below the seed. The 120 cap applies last.
+ *
+ * Exported for tests: the ordering is the whole fix for a host-wide sitemap
+ * hiding the seed's own subtree, and it is provable without network.
+ */
+export function orderMapCandidates(seed: string, candidates: string[], maxDepth?: number): string[] {
+  const ordered = candidates
+    .map((url, index) => ({
+      url,
+      index,
+      affinity: pathAffinity(seed, url),
+      depth: relativePathDepth(seed, url),
+    }))
+    .sort((a, b) => b.affinity - a.affinity || a.depth - b.depth || a.index - b.index)
+    .filter((entry) => maxDepth === undefined || entry.depth <= maxDepth)
+    .map((entry) => entry.url);
+  const withoutSeed = ordered.filter((url) => normalizeUrl(url) !== normalizeUrl(seed));
+  return [seed, ...withoutSeed].slice(0, CRAWL_MAP_LIMIT);
+}
+
+async function discoverSitemaps(
+  seedHost: string,
+  cap: number,
+  seedUrl?: string,
+  prioritizeSeedPath = false
+): Promise<{ robots: Robots; entries: SitemapEntry[] }> {
   const robots = await fetchRobots(seedHost);
   const candidates: string[] = [
     `https://${seedHost}/sitemap.xml`,
@@ -240,8 +336,12 @@ async function discoverSitemaps(seedHost: string, cap: number): Promise<{ robots
 
   const allEntries: SitemapEntry[] = [];
   const seen = new Set<string>();
+  // Map mode needs headroom so the seed's own subtree can be found in a large
+  // sitemap. Every other mode keeps the v2.9.2 window (`cap * 2`), because
+  // raising it would silently enlarge their frontier.
+  const entryCeiling = prioritizeSeedPath ? MAX_SITEMAP_ENTRIES : cap * 2;
   for (const cand of candidates) {
-    if (allEntries.length >= cap * 2) break;
+    if (allEntries.length >= entryCeiling) break;
     if (seen.has(cand)) continue;
     seen.add(cand);
     const xml = await fetchText(cand);
@@ -251,24 +351,32 @@ async function discoverSitemaps(seedHost: string, cap: number): Promise<{ robots
     const isIndex = xml.includes("<sitemapindex");
     if (isIndex && entries.length > 0) {
       for (const e of entries.slice(0, 20)) {
-        if (allEntries.length >= cap * 2) break;
+        if (allEntries.length >= entryCeiling) break;
         const childXml = await fetchText(e.loc);
         if (!childXml) continue;
         const childEntries = parseSitemapXml(childXml);
         for (const ce of childEntries) {
-          if (allEntries.length >= cap * 2) break;
+          if (allEntries.length >= entryCeiling) break;
           allEntries.push(ce);
         }
       }
     } else {
       for (const e of entries) {
-        if (allEntries.length >= cap * 2) break;
+        if (allEntries.length >= entryCeiling) break;
         allEntries.push(e);
       }
     }
   }
   // newest first if lastmod present
   allEntries.sort((a, b) => (b.lastmod ?? "").localeCompare(a.lastmod ?? ""));
+  // Seed-path entries are promoted to the front BEFORE the final cap. A large
+  // site lists its changelog/blog newest-first, so an unrelated subtree could
+  // fill the whole window and the seed's own path would never be seen. Only map
+  // mode needs this: full/content keep their previous newest-first window. The
+  // sort is stable, so lastmod order survives inside each affinity tier.
+  if (prioritizeSeedPath && seedUrl) {
+    allEntries.sort((a, b) => pathAffinity(seedUrl, b.loc) - pathAffinity(seedUrl, a.loc));
+  }
   return { robots, entries: allEntries.slice(0, cap * 4) };
 }
 
@@ -413,6 +521,10 @@ export async function crawlWeb(opts: CrawlWebOptions): Promise<CrawlResult> {
   const deadlineMs = (opts.deadline_s ?? 120) * 1000;
   const maxPages = opts.max_pages ?? 10;
   const maxDepth = opts.max_depth ?? 2;
+  // Map mode has no link hops to count, so max_depth there is a path depth
+  // below the seed. Undefined means unlimited: the crawl default of 2 must not
+  // silently trim a host-wide inventory for a caller that never set a limit.
+  const mapMaxDepth = opts.max_depth;
   const maxTotalChars = opts.max_total_chars ?? 60_000;
   const perPageMax = opts.per_page_max ?? 8_000;
   const mode: CrawlMode = opts.mode ?? "full";
@@ -457,12 +569,12 @@ export async function crawlWeb(opts: CrawlWebOptions): Promise<CrawlResult> {
   let robots: Robots = { disallows: [], crawlDelay: null };
 
   if (mode !== "content") {
-    const discovered = await discoverSitemaps(seedHost, 120);
+    const discovered = await discoverSitemaps(seedHost, 120, seed, mode === "map");
     robots = discovered.robots;
     sitemapEntries = discovered.entries;
     const localeSet = new Set<string>();
+    const candidates: string[] = [];
     for (const e of sitemapEntries) {
-      if (map.length >= 120) break;
       try {
         const u = new URL(e.loc);
         if (sameHost && u.hostname !== seedHost) continue;
@@ -473,8 +585,18 @@ export async function crawlWeb(opts: CrawlWebOptions): Promise<CrawlResult> {
         const canon = u.pathname.toLowerCase().replace(/^\/(en|de|fr|es|ja|zh|ko|pt|ru|ar)\//, "/");
         if (localeSet.has(canon)) continue;
         localeSet.add(canon);
-        map.push(e.loc);
+        candidates.push(e.loc);
       } catch { /* skip bad url */ }
+    }
+    if (mode === "map") {
+      // Seed first, then the closest paths. A sitemap is host-wide and usually
+      // newest-first, so the seed's own subtree must be promoted explicitly or
+      // a 120-entry cap can be spent entirely on an unrelated section. An
+      // explicit max_depth limits the inventory to that depth below the seed
+      // path; absent, the whole sitemap inventory is eligible.
+      map = orderMapCandidates(seed, candidates, mapMaxDepth);
+    } else {
+      map = candidates.slice(0, CRAWL_MAP_LIMIT);
     }
   } else {
     if (respectRobots) robots = await fetchRobots(seedHost);
@@ -482,7 +604,9 @@ export async function crawlWeb(opts: CrawlWebOptions): Promise<CrawlResult> {
 
   if (mode === "map") {
     const skipped: Array<{ url: string; reason: string }> = [];
-    if (map.length === 0) skipped.push({ url: seed, reason: "no sitemap found at common locations : use mode=content to BFS from the seed" });
+    // The seed is always in the map, so an empty map can no longer signal
+    // "no sitemap". Report the seed-only case honestly.
+    if (map.length <= 1) skipped.push({ url: seed, reason: "no sitemap found at common locations : map contains the seed only, use mode=content to BFS from the seed" });
     return {
       seed,
       pages: [],

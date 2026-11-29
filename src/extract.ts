@@ -162,6 +162,92 @@ export function isRenderAbortNotice(content: string): boolean {
   );
 }
 
+/** A DOM this large is a real application shell, not a thin page. */
+export const CHROME_ONLY_MIN_DOM_CHARS = 5000;
+/** Extracted content this short from such a DOM means the extractor lost the page. */
+export const CHROME_ONLY_MAX_CONTENT_CHARS = 1200;
+/** Prose this short means almost everything left was link text, nav or banners. */
+export const CHROME_ONLY_MAX_PROSE_CHARS = 200;
+
+/**
+ * Count the characters of genuine prose in an HTML document.
+ *
+ * Chrome is removed before counting: scripts, styles, SVG, and the structural
+ * furniture (nav, header, footer, aside, form) plus anchor text, because a link
+ * label is navigation, not prose. What remains is what a reader would actually
+ * read. Regex-based on purpose — this is a heuristic gate, not a parser.
+ */
+export function proseTextLength(html: string): number {
+  if (!html) return 0;
+  const stripped = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<nav\b[^>]*>[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<header\b[^>]*>[\s\S]*?<\/header>/gi, " ")
+    .replace(/<footer\b[^>]*>[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside\b[^>]*>[\s\S]*?<\/aside>/gi, " ")
+    .replace(/<form\b[^>]*>[\s\S]*?<\/form>/gi, " ")
+    .replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, " ");
+  const text = stripped
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&[a-z#0-9]+;/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length;
+}
+
+/**
+ * Count the characters of genuine prose in extracted Markdown.
+ *
+ * Markdown carries its chrome as syntax rather than tags: image and link
+ * elements (`![alt](url)`, `[label](url)`) are navigation, and bare URLs are
+ * references. Both are removed before counting, along with structural markers.
+ */
+export function markdownProseLength(markdown: string): number {
+  if (!markdown) return 0;
+  const text = markdown
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/https?:\/\/\S+/g, " ")
+    .replace(/[#>*_`~|[\]()-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return text.length;
+}
+
+/**
+ * A page whose DOM is large but whose extracted content and prose are both
+ * tiny is a JavaScript shell that never rendered its content. All three
+ * thresholds must hold together: any one alone produces false positives on
+ * legitimate link directories and on genuinely short pages.
+ */
+export function isChromeOnlyExtraction(input: {
+  domChars: number;
+  contentChars: number;
+  proseChars: number;
+}): boolean {
+  return (
+    input.domChars >= CHROME_ONLY_MIN_DOM_CHARS &&
+    input.contentChars < CHROME_ONLY_MAX_CONTENT_CHARS &&
+    input.proseChars < CHROME_ONLY_MAX_PROSE_CHARS
+  );
+}
+
+/**
+ * Markdown convenience wrapper: derive both counts from the extracted text and
+ * the rendered DOM size. Used by the empty-extraction guard and the one-shot
+ * full-DOM retry.
+ */
+export function isChromeOnlyMarkdown(markdown: string, domChars: number): boolean {
+  return isChromeOnlyExtraction({
+    domChars,
+    contentChars: markdown.trim().length,
+    proseChars: markdownProseLength(markdown),
+  });
+}
+
 /** Extracts the text content of a CSS selector (first match), or null. */
 export function selectText(html: string, selector: string): string | null {
   const $ = load(html);

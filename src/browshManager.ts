@@ -133,6 +133,27 @@ export function resolveRenderTimeouts(env: NodeJS.ProcessEnv = process.env): {
 }
 
 /**
+ * The queue-wait budget that actually runs for this process. Exported so a
+ * caller can hand it to its own `DeadlineBudget` as the extra wall-clock
+ * allowance a paused wait may legitimately consume — the queue refuses to make
+ * a waiter wait longer than this, so it is the honest upper bound on paused
+ * time.
+ */
+export const BROWSH_QUEUE_TIMEOUT_MS = resolveRenderTimeouts().queue;
+
+/**
+ * Hooks that bracket the time a render spends waiting for the single browser
+ * slot. They exist so a caller can stop charging its own deadline for time
+ * that belongs to another caller's render.
+ */
+export interface QueueWaitHooks {
+  /** Called immediately before the waiter starts waiting. */
+  onQueueWaitStart?: () => void;
+  /** Called exactly once when the wait ends, whether granted, timed out or aborted. */
+  onQueueWaitEnd?: () => void;
+}
+
+/**
  * Defaults for the browser crash circuit-breaker.
  *
  * A Browsh 1.8.0 child can die from a Go interfacer panic when Firefox starts
@@ -256,7 +277,7 @@ export class RenderQueue {
    * expired — in which case the slot was never taken and nothing must be
    * released by the caller.
    */
-  acquire(signal?: AbortSignal): Promise<AcquireOutcome> {
+  acquire(signal?: AbortSignal, hooks?: QueueWaitHooks): Promise<AcquireOutcome> {
     if (signal?.aborted) {
       return Promise.resolve({ granted: false, reason: "aborted" });
     }
@@ -264,6 +285,16 @@ export class RenderQueue {
       this.busy = true;
       return Promise.resolve({ granted: true });
     }
+    // The slot is taken, so this call is about to wait. Bracket the wait only:
+    // an immediately-granted acquire must not pause a caller's budget.
+    let hooksOpen = false;
+    const closeHooks = (): void => {
+      if (!hooksOpen) return;
+      hooksOpen = false;
+      hooks?.onQueueWaitEnd?.();
+    };
+    hooks?.onQueueWaitStart?.();
+    hooksOpen = true;
     return new Promise<AcquireOutcome>((resolve) => {
       const waiter: Waiter = { resolve: () => undefined, aborted: false };
       let settled = false;
@@ -274,6 +305,9 @@ export class RenderQueue {
         settled = true;
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
+        // The wait ends on every path (grant, timeout, abort), so the pause
+        // closes exactly once even when the queue budget or signal fires.
+        closeHooks();
         resolve(reason ? { granted, reason } : { granted });
       };
 
@@ -612,9 +646,9 @@ class BrowshManager {
    * Acquire the render slot. Delegates to the queue, which bounds the wait by
    * the caller's signal and the queue budget. See {@link RenderQueue.acquire}.
    */
-  private acquire(signal?: AbortSignal): Promise<AcquireOutcome> {
+  private acquire(signal?: AbortSignal, hooks?: QueueWaitHooks): Promise<AcquireOutcome> {
     console.error("[browshManager] acquire (busy=%s, waiting=%d)", this.queue.isBusy, this.queue.pending);
-    return this.queue.acquire(signal);
+    return this.queue.acquire(signal, hooks);
   }
 
   /** Release the render slot, handing control to the first live waiter. */
@@ -632,7 +666,8 @@ class BrowshManager {
   private async fetchRaw(
     url: string,
     mode: "PLAIN" | "DOM",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    hooks?: QueueWaitHooks
   ): Promise<string> {
     // Reject before queueing while the breaker is open. A queued render would
     // otherwise occupy the single slot only to discover the browser is down.
@@ -643,7 +678,7 @@ class BrowshManager {
         { url }
       );
     }
-    const outcome = await this.acquire(signal);
+    const outcome = await this.acquire(signal, hooks);
     if (!outcome.granted) {
       // The wait ended without the mutex: the request was aborted, or it sat
       // behind the mutex past the queue budget. No render was attempted and the
@@ -961,14 +996,14 @@ class BrowshManager {
   }
 
   /** Fetches JS-rendered plain text. */
-  async fetchPlain(url: string, signal?: AbortSignal): Promise<string> {
-    const raw = await this.fetchRaw(url, "PLAIN", signal);
+  async fetchPlain(url: string, signal?: AbortSignal, hooks?: QueueWaitHooks): Promise<string> {
+    const raw = await this.fetchRaw(url, "PLAIN", signal, hooks);
     return cleanPlainText(raw);
   }
 
   /** Fetches JS-rendered HTML (DOM). */
-  async fetchDom(url: string, signal?: AbortSignal): Promise<string> {
-    return this.fetchRaw(url, "DOM", signal);
+  async fetchDom(url: string, signal?: AbortSignal, hooks?: QueueWaitHooks): Promise<string> {
+    return this.fetchRaw(url, "DOM", signal, hooks);
   }
 
   /** Cleanly shutdown process (called once at server exit). */

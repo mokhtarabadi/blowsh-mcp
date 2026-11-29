@@ -1,6 +1,6 @@
 {
   "name": "blowsh-mcp",
-  "version": "2.9.2",
+  "version": "2.9.3",
   "description": "An MCP server exposing Browsh (the JavaScript-capable terminal browser) to AIs and agents over the Model Context Protocol.",
   "author": "Mohammad Reza Mokhtarabadi <mmokhtarabadi@gmail.com>",
   "license": "MIT",
@@ -10,6 +10,7 @@
     "build": "tsc",
     "start": "node dist/server.js",
     "dev": "tsx src/server.ts",
+    "verify": "npm run build && for f in tests/*.ts; do echo \"== $f\"; tsx \"$f\" || exit 1; done",
     "prepare": "npm run build"
   },
   "dependencies": {

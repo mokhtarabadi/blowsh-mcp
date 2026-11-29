@@ -25,6 +25,7 @@
 import fs from "node:fs";
 import {
   BROWSH_STARTUP_TIMEOUT_MESSAGE,
+  BROWSH_QUEUE_TIMEOUT_MS,
   DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
   DEFAULT_QUEUE_TIMEOUT_MS,
   DEFAULT_RENDER_TIMEOUT_MS,
@@ -33,6 +34,7 @@ import {
   isStartupProbeTimeout,
   resolveRenderTimeouts,
 } from "../src/browshManager.js";
+import { cheapFallbackSliceMs } from "../src/deadline.js";
 import { FetchError } from "../src/errors.js";
 import {
   ENRICH_BUDGET_MS,
@@ -230,15 +232,26 @@ function testLadder(): void {
   const queue = DEFAULT_QUEUE_TIMEOUT_MS;
   const search = resolveSearchDeadline(undefined);
 
-  // The invariant: a queued render must be able to finish inside the search
-  // budget. queue is the longest a render may wait for the slot, and render is
-  // how long it then needs — a search budget below their sum aborts renders
-  // that were still legitimately queued, which is the failure this ladder
-  // exists to prevent.
+  // Pause semantics (issue #2, defect #2): a search's wall clock may now
+  // legitimately exceed `SEARCH_DEADLINE_MS` by the queue wait it sat out,
+  // because that wait is another caller's work. The documented upper bound is
+  // therefore `SEARCH_DEADLINE_MS + BROWSH_QUEUE_TIMEOUT_MS`, enforced by the
+  // DeadlineBudget backstop. What must still hold is that one queued render
+  // fits inside that bound, and that a search funds at least one render.
   check(
-    `search budget (${search}) covers queue + render (${queue + render})`,
-    search >= queue + render,
-    `${search} < ${queue + render}`
+    `search budget (${search}) funds at least one render (${render})`,
+    search >= render,
+    `${search} < ${render}`
+  );
+  check(
+    `the wall-clock bound (${search + BROWSH_QUEUE_TIMEOUT_MS}) covers queue + render (${queue + render})`,
+    search + BROWSH_QUEUE_TIMEOUT_MS >= queue + render,
+    `${search + BROWSH_QUEUE_TIMEOUT_MS} < ${queue + render}`
+  );
+  check(
+    "the post-expiry cheap fallback tail is bounded to 2000ms",
+    cheapFallbackSliceMs(search) === 2000,
+    String(cheapFallbackSliceMs(search))
   );
 
   // The queue budget must fund at least two renders: the worst single-query
@@ -280,9 +293,9 @@ function testLadder(): void {
   const live = resolveRenderTimeouts(process.env);
   const liveSearch = resolveSearchDeadline(process.env.SEARCH_DEADLINE_MS ? Number(process.env.SEARCH_DEADLINE_MS) : undefined);
   check(
-    `env-resolved ladder holds: search (${liveSearch}) covers queue + render (${live.queue + live.render})`,
-    liveSearch >= live.queue + live.render,
-    `env BROWSH_QUEUE_TIMEOUT_MS/BROWSH_REQUEST_TIMEOUT_MS/SEARCH_DEADLINE_MS break the ladder`
+    `env-resolved search (${liveSearch}) funds one render (${live.render})`,
+    liveSearch >= live.render,
+    "env SEARCH_DEADLINE_MS < BROWSH_REQUEST_TIMEOUT_MS"
   );
   check(
     `env-resolved queue (${live.queue}) funds two renders (${live.render * 2})`,

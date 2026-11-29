@@ -9,7 +9,9 @@ All runtime code for the blowsh-mcp MCP server (TypeScript 7 strict, NodeNext ES
 | `html2markdownManager.ts` | Spawn wrapper for the html2markdown CLI |
 | `ssrf.ts` | `assertSafeUrl` guard — must run before any URL reaches the network |
 | `cache.ts` | TTL in-memory render cache |
-| `extract.ts` | Main-content extraction, selector/toc/section/focus/must_contain/stitch |
+| `deadline.ts` | Pause-aware `DeadlineBudget` (work budget + queue-wait pause + backstop) and the bounded cheap-fallback slice |
+| `version.ts` | Single `VERSION` / `USER_AGENT` literal, tied to `package.json` by a drift test |
+| `extract.ts` | Main-content extraction, selector/toc/section/focus/must_contain/stitch, chrome-only detection |
 | `errors.ts` | `FetchError` + message formatting (never return error strings as success) |
 | `guard.ts` | Bot-guard detection + per-host verdict cache + fetch logging |
 | `proxyConfig.ts` | Resolve `PROXY_*` env, seed axios proxy env, write Firefox `user.js` into the redirected profile |
@@ -20,6 +22,8 @@ Rules: every outbound URL passes `assertSafeUrl`; every failure throws `FetchErr
 Proxy configuration is additive and runs after the SSRF guard. `proxyConfig.ts` resolves the six `PROXY_*` variables at startup, seeds `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` for axios (no per-callsite edits), and writes `network.proxy.*` plus deterministic WebRTC hardening preferences to `<BROWSH_PROFILE_DIR>/.config/browsh/firefox_profile/user.js` before every Browsh spawn. Every mode appends `media.peerconnection.enabled=false`, `media.peerconnection.ice.proxy_only=true`, and `media.peerconnection.ice.no_host=true` so WebRTC cannot expose host public or local/private IPs. Direct mode writes `network.proxy.type=0` plus the same WebRTC block to defeat stale volume state, and loopbacks are always bypassed so `127.0.0.1:4333` and Marionette stay local.
 
 `browshManager` owns one Browsh/Firefox child behind one FIFO mutex. An unexpected child exit is detected through the `exit`/`error` events (not `ChildProcess.killed`, which stays false on a self-exit), counted by the exported timer-free `CrashCircuit`, and answered by rejecting new renders during a cooldown plus quarantining the suspect profile. Intentional recycle, idle-kill, and shutdown null the process reference before killing, so they are never counted as crashes. Quarantine arms on `stormPending`, set only when a configured-size crash burst opens the circuit, so spaced crashes over a long uptime never move the profile; the lifetime `totalCrashes` field is observability only. `queuePressure` lets optional caller work shed itself instead of growing the queue.
+
+`deadline.ts` keeps the search budget honest under a single render slot: `DeadlineBudget` pauses while a render waits (`RenderQueue.acquire` reports the wait through `QueueWaitHooks`) and a never-paused backstop bounds total wall clock. `version.ts` is the only place the packaged version is written; `server.ts` and every direct-axios `User-Agent` import it.
 
 ### Orphan Firefox cleanup
 

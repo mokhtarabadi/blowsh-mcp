@@ -86,3 +86,41 @@ The invariant is asserted in `tests/search-timeout-hardening-tests.ts` (the `tim
 **Consequences.** Archived pages remain recoverable when the availability API times out. A failed rescue pays at most one extra availability request and one CDX request. Existing `archive.stale`, original-error rethrow, banner, cache, and deadline contracts remain unchanged.
 
 **Rollback.** Restore the prior classifier and `fetchWaybackOutcome` bodies and remove the empty-extraction branch from `isHardFailure`. The new regression checks then fail as the intended signal.
+
+## 2026-11-29 — Search budget pauses in the render queue; the consensus pool is sequential
+
+**Context.** A live research session ran six parallel `search_web` calls with `deadline_ms: 6000`; four failed with `deadline.hit` and the wall clock reached 11.3 s. The budget timer was armed in the public entry, before `RenderQueue.acquire`, so time spent waiting behind other callers' renders was charged to the waiting search.
+
+**Decision.** `src/deadline.ts` introduces `DeadlineBudget`, a refcounted pause/resume work budget with a never-paused backstop at `budget + BROWSH_QUEUE_TIMEOUT_MS`. `RenderQueue.acquire(signal, hooks)` brackets only the waiting region and closes its hooks in a `finally`; `searchWeb` maps them to `pause()`/`resume()` and passes them to every render. The tier-3 consensus pool renders sequentially instead of via `Promise.allSettled`, because every render serializes on one browser slot anyway: concurrent fan-out only stacked queue waiters, so peak queue depth per search drops from four to one. Merge/dedup semantics are unchanged.
+
+**Alternatives rejected.** Starting the budget after `acquire()` hides the queue cost entirely and cannot bound the whole search. A separate queue budget and render budget would add caller-visible knobs with no independent meaning.
+
+**Consequences.** `deadline_ms` bounds search work rather than search work plus other callers' renders. Total wall clock is bounded by the backstop. A lost `resume()` cannot hang a caller.
+
+**Rollback.** Restore the single `setTimeout` race and the concurrent pool; remove the hooks from `searchWeb`. `tests/deadline-budget-tests.ts` and `tests/render-queue-pause-tests.ts` fail as the signal.
+
+## 2026-11-29 — A browser-tier 404 is a failure, checked before the cache write
+
+**Context.** `fetch_web_batch` returned `ok: true` for `https://benchlm.ai/models/kimi-2-7-code`, whose origin answers 404. `sniffContentType` let axios throw on 4xx, so it returned null and `renderOnce` never learned the status; Browsh rendered the error page body with HTTP 200.
+
+**Decision.** The sniff uses `validateStatus: () => true` and returns the real status; `renderOnce` fails any status `>= 400` with `statusCode` set. The status is resolved by `preflightStatus` BEFORE `browshManager.ensureStarted()`, so a 404 costs no browser boot; tier 2 (which skips the sniff by contract) uses a tri-state HEAD probe where 405/501 and transport errors are "unknown" and proceed. The check precedes every `pageCache.set`, so an error page is never cached as success.
+
+**Alternatives rejected.** Scanning the rendered markdown for "404"/"page not found" false-positives on articles discussing 404s.
+
+**Consequences.** A 404/5xx is a failed fetch on the HTTP and browser tiers. A bot-guard status (`401|403|429`) on an HTML response proceeds to the browser so `detectGuard` can report it. One extra HEAD per tier-2/enhanced render.
+
+**Follow-up (QA hotfix).** The preflight failure runs through the same `archive="auto"` rescue as the render path (`archiveRescue`, now also used by the stitch catch so `links`/`media` handling cannot drift). The chrome-only gate is scoped to eligible unscoped full-page markdown only (`chromeOnlyEligible`), because `toc`, `section`, `focus`, `must_contain`, `selector` and `stitch` return deliberately short content. The sniff and probe fall back to GET on ANY HEAD error status (not just 405/501), so a HEAD-only 403/429 cannot fail a page whose GET succeeds. `isRenderableErrorStatus(status, willRenderHtml)` exempts `401|403|429` only when the browser will render HTML, which restores bot-guarded pages without weakening the 404/5xx contract, and both probes now send the packaged `USER_AGENT`.
+
+**Rollback.** Restore the throwing sniff and remove `preflightStatus`; `tests/browser-tier-status-tests.ts` fails as the signal.
+
+## 2026-11-29 — Map mode is seed-path-scoped; chrome-only markdown is empty
+
+**Context.** `crawl_web({ url: "https://opencode.ai/console/go", mode: "map" })` returned 120 changelog URLs and not the seed. Separately, `https://llm-stats.com/models/grok-4-7` returned 215 characters of banner as `ok: true`.
+
+**Decision.** `orderMapCandidates` always inserts the seed, then sorts by path affinity, depth below the seed, and original sitemap order before the 120 cap; `discoverSitemaps` promotes seed-path entries inside the window it keeps. An explicit `max_depth` limits the map to that path depth below the seed; omitted it is unlimited, while full/content keep the default 2. `isChromeOnlyExtraction` (DOM `>= 5000`, content `< 1200`, prose `< 200`) runs for markdown only, with one full-DOM retry before `empty.extraction`; `html` stays exempt and `plain` has no DOM.
+
+**Alternatives rejected.** Link-density-only detection would flag legitimate link directories; a body-text "404" heuristic would false-positive on articles.
+
+**Consequences.** Map output is stable and always contains the seed. A large SPA shell that lost its content fails honestly instead of returning nav chrome.
+
+**Rollback.** Restore the sitemap-order loop and drop the chrome-only predicate; `tests/crawl-map-scope-tests.ts` and `tests/chrome-only-extraction-tests.ts` fail as the signal.

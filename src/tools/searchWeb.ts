@@ -1,10 +1,12 @@
 // Sibling Docs: src/tools/README.md | Decisions: src/tools/DECISIONS.md
 import { load } from "cheerio";
 import axios from "axios";
-import { browshManager } from "../browshManager.js";
+import { browshManager, BROWSH_QUEUE_TIMEOUT_MS, type QueueWaitHooks } from "../browshManager.js";
 import { assertSafeUrl } from "../ssrf.js";
 import { FetchError, createDeadlineError, isDeadlineHitError } from "../errors.js";
 import { TtlCache } from "../cache.js";
+import { DeadlineBudget, CHEAP_FALLBACK_MIN_MS, cheapFallbackSliceMs } from "../deadline.js";
+import { USER_AGENT } from "../version.js";
 import { fetchWeb } from "./fetchWeb.js";
 
 /**
@@ -529,7 +531,7 @@ async function fetchGithubResults(query: string): Promise<SearchResult[]> {
     await assertSafeUrl(url);
     const res = await axios.get(url, {
       timeout: 6000,
-      headers: { "User-Agent": "blowsh-mcp/2.3.2", Accept: "text/html" },
+      headers: { "User-Agent": USER_AGENT, Accept: "text/html" },
       maxRedirects: 3,
     });
     const $ = load(String(res.data));
@@ -707,12 +709,13 @@ interface EngineRender {
  */
 async function renderEngine(
   engine: { id: string; url: string; parse: (html: string) => SearchResult[] },
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  hooks?: QueueWaitHooks
 ): Promise<EngineRender> {
   await assertSafeUrl(engine.url);
   try {
     await browshManager.ensureStarted();
-    const dom = await browshManager.fetchDom(engine.url, signal);
+    const dom = await browshManager.fetchDom(engine.url, signal, hooks);
     if (isBlockedPage(dom)) {
       markEngineBlocked(engine.id);
       return { results: [], blocked: true };
@@ -765,26 +768,51 @@ function mergeResults(sets: SearchResult[][]): SearchResult[] {
 // Cheap browser-free fallback (used ONLY after a deadline.hit with zero data)
 // ---------------------------------------------------------------------------
 
-const CHEAP_UA = { "User-Agent": "blowsh-mcp/2.3.2", Accept: "text/html" };
-
 /**
  * Fetches DDG-html + Mojeek pages over plain HTTP (no Browsh) and parses
- * them with the standard organic parsers. Best-effort: any failure yields [].
+ * them with the standard organic parsers.
+ *
+ * The whole call is bounded by ONE total cap, not one cap per request: the
+ * first GET gets the cap, the second gets cap minus elapsed, and no request
+ * starts when less than the floor remains. Without this, a "hard" deadline of
+ * 1500 ms could return after 6.5 s because two 8 s timeouts ran back to back
+ * after the budget had already fired.
+ *
+ * Best-effort: any failure yields whatever the earlier engines produced.
  */
-async function fetchCheapFallback(query: string, max: number): Promise<SearchResult[]> {
-  const jobs: Promise<SearchResult[]>[] = [
-    axios
-      .get(ddgSearchUrl(query, 1), { timeout: 8000, headers: CHEAP_UA, maxRedirects: 3 })
-      .then((r) => parseDuckDuckGo(String(r.data), "https://duckduckgo.com/"))
-      .catch(() => [] as SearchResult[]),
-    axios
-      .get(mojeekSearchUrl(query, 1), { timeout: 8000, headers: CHEAP_UA, maxRedirects: 3 })
-      .then((r) => parseMojeek(String(r.data), "https://www.mojeek.com/"))
-      .catch(() => [] as SearchResult[]),
+async function fetchCheapFallback(
+  query: string,
+  max: number,
+  totalCapMs: number
+): Promise<SearchResult[]> {
+  const startedAt = Date.now();
+  const jobs: Array<{ url: string; parse: (html: string) => SearchResult[] }> = [
+    { url: ddgSearchUrl(query, 1), parse: (html) => parseDuckDuckGo(html, "https://duckduckgo.com/") },
+    { url: mojeekSearchUrl(query, 1), parse: (html) => parseMojeek(html, "https://www.mojeek.com/") },
   ];
-  const sets = await Promise.all(jobs);
+  const sets: SearchResult[][] = [];
+  for (const job of jobs) {
+    const remaining = totalCapMs - (Date.now() - startedAt);
+    if (remaining < CHEAP_FALLBACK_MIN_MS) break;
+    try {
+      const response = await axios.get(job.url, {
+        timeout: remaining,
+        // A fresh signal per request: the search budget signal is already
+        // aborted by definition when this fallback runs.
+        signal: AbortSignal.timeout(remaining),
+        headers: { "User-Agent": USER_AGENT, Accept: "text/html" },
+        maxRedirects: 3,
+        validateStatus: () => true,
+      });
+      if (response.status >= 400) continue;
+      const parsed = job.parse(String(response.data));
+      if (parsed.length > 0) sets.push(parsed);
+    } catch {
+      // Best effort: a failed cheap probe is not a search failure.
+    }
+  }
   const now = Date.now();
-  const merged = mergeResults(sets.filter((s) => s.length > 0));
+  const merged = mergeResults(sets);
   return merged.slice(0, max).map((r) => ({ ...r, fetched_at: now }));
 }
 
@@ -800,6 +828,7 @@ async function searchSingleQuery(
   intent: SearchIntent,
   deadlineMs: number,
   externalSignal?: AbortSignal,
+  hooks?: QueueWaitHooks,
   retried = false
 ): Promise<SearchResult[]> {
   const startedAt = Date.now();
@@ -821,11 +850,11 @@ async function searchSingleQuery(
   else if (intent === "entity") verticalPromises.push(fetchWikipediaResults(query));
   // auto may still add entity if query looks factual — but keep simple: only forced intent triggers verticals for now
 
+  // Only the caller's budget gates this query. A per-query timer would start
+  // before the render queue and charge queue wait to this search — the exact
+  // starvation defect this wiring removes. The outer DeadlineBudget aborts
+  // every in-flight render and excludes time spent waiting for the slot.
   const controller = new AbortController();
-  const deadlineTimer = deadlineMs ? setTimeout(() => controller.abort(), deadlineMs) : null;
-  // The caller's signal (the outer search budget) aborts the inner renders
-  // too, so a search that runs out of budget stops holding the browser mutex
-  // instead of rendering on in the background.
   const onExternalAbort = (): void => controller.abort();
   if (externalSignal?.aborted) {
     controller.abort();
@@ -859,7 +888,7 @@ async function searchSingleQuery(
       if (isEngineSkipped("google", breakerArmed)) {
         console.error("[searchWeb] skipping tier-1 google: remembered as blocked");
       } else {
-        const googleRender = await renderEngine(googleEngine, controller.signal);
+        const googleRender = await renderEngine(googleEngine, controller.signal, hooks);
         if (googleRender.results.length > 0) {
           engineResults.push(googleRender.results);
         }
@@ -882,7 +911,7 @@ async function searchSingleQuery(
         if (isEngineSkipped("startpage", breakerArmed)) {
           console.error("[searchWeb] skipping tier-2 startpage: remembered as blocked");
         } else {
-          const startpageRender = await renderEngine(startpageEngine, controller.signal);
+          const startpageRender = await renderEngine(startpageEngine, controller.signal, hooks);
           if (startpageRender.results.length > 0) {
             engineResults.push(startpageRender.results);
           }
@@ -911,13 +940,23 @@ async function searchSingleQuery(
       );
       const poolEngines = liveEngines.length > 0 ? liveEngines : fallbackEngines;
 
-      const poolOutcomes = await Promise.allSettled(
-        poolEngines.map(async (engine) => renderEngine(engine, controller.signal))
-      );
-
-      for (const o of poolOutcomes) {
-        if (o.status === "fulfilled" && o.value.results.length > 0) {
-          engineResults.push(o.value.results);
+      // Run the pool SEQUENTIALLY. Every render serializes on the one browser
+      // slot, so a concurrent fan-out only stacks queue waiters behind that
+      // slot: it buys no throughput and it made a search hold several places
+      // in the queue at once. One engine at a time keeps the same consensus
+      // pool and the same merge/dedup semantics while peak queue depth for a
+      // single search stays at one.
+      for (const engine of poolEngines) {
+        if (controller.signal.aborted) break;
+        try {
+          const outcome = await renderEngine(engine, controller.signal, hooks);
+          if (outcome.results.length > 0) engineResults.push(outcome.results);
+        } catch (e) {
+          if (!axios.isCancel(e) && !(axios.isAxiosError(e) && e.code === "ERR_CANCELED")) {
+            console.error(
+              `[searchWeb] ${engine.id} attempt failed: ${e instanceof Error ? e.message : String(e)}`
+            );
+          }
         }
       }
     }
@@ -957,7 +996,7 @@ async function searchSingleQuery(
     if (merged.length === 0 && !instantAnswer && !retried && (intent === "news" || intent === "entity")) {
       const simple = simplifyQuery(query);
       if (simple && simple.toLowerCase() !== query.toLowerCase().replace(/\s+/g, " ").trim()) {
-        return searchSingleQuery(simple, maxResults, page, enrich, "web", deadlineMs, externalSignal, true);
+        return searchSingleQuery(simple, maxResults, page, enrich, "web", deadlineMs, externalSignal, hooks, true);
       }
     }
 
@@ -1003,7 +1042,6 @@ async function searchSingleQuery(
     }
     return sliced;
   } finally {
-    if (deadlineTimer) clearTimeout(deadlineTimer);
     externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
@@ -1014,15 +1052,18 @@ async function searchSingleQuery(
 
 /**
  * Searches the web through rendered search engines and returns ranked results.
- * Engines (DDG, Bing, Brave, Mojeek) are rendered concurrently; results are
- * merged by consensus (cross-engine agreement) + dedup, rather than winner-takes-all.
+ * Engines (DDG, Bing, Brave, Mojeek) are rendered one at a time — every render
+ * shares the single browser slot — and merged by consensus (cross-engine
+ * agreement) + dedup, rather than winner-takes-all.
  * Intent verticals (github, wikipedia, arxiv, hn) are added when intent dictates.
- * Query variants run in parallel and are merged.
+ * Query variants run sequentially and are merged.
  *
- * Every search runs under a wall-clock budget: the caller's `deadline_ms`
- * when given, otherwise `SEARCH_DEADLINE_MS` (default 900000 ms). When the budget
- * expires the in-flight renders are aborted — so a timed-out search stops
- * holding the browser mutex — and the call ends in an honest `deadline.hit`.
+ * Every search runs under a work budget: the caller's `deadline_ms`
+ * when given, otherwise `SEARCH_DEADLINE_MS` (default 900000 ms). Time spent
+ * waiting for the render slot is excluded, a backstop bounds total wall clock,
+ * and when the budget expires the in-flight renders are aborted — so a
+ * timed-out search stops holding the browser mutex — and the call ends in an
+ * honest `deadline.hit`.
  */
 export async function searchWeb(
   query: string,
@@ -1043,10 +1084,30 @@ export async function searchWeb(
   const budgetMs = resolveSearchDeadline(deadlineMs);
   const startedAt = Date.now();
 
-  // One controller for the whole search: when the budget expires it aborts
-  // every in-flight render, so a timed-out search stops holding the browser
-  // mutex instead of rendering on in the background.
-  const budgetController = new AbortController();
+  const deadlineError = createDeadlineError(
+    `deadline.hit: search timed out after ${budgetMs}ms (query: ${query})`
+  );
+
+  // The budget is PAUSED while a render waits for the single browser slot.
+  // That wait is another caller's work, so charging it here made six parallel
+  // searches fail on each other while only two (cache hits) survived. The
+  // backstop timer (budget + the queue's own ceiling) guarantees termination
+  // even if a resume is ever lost, so a paused search still cannot hang.
+  let rejectOnExpiry: ((reason?: unknown) => void) | null = null;
+  const budgetPromise = new Promise<SearchResult[]>((_, reject) => {
+    rejectOnExpiry = reject;
+  });
+  const budget = new DeadlineBudget(budgetMs, {
+    queueAllowanceMs: BROWSH_QUEUE_TIMEOUT_MS,
+    onExpire: (reason) => {
+      console.error(`[searchWeb] ${reason} expiry after ${budgetMs}ms (query: ${query})`);
+      rejectOnExpiry?.(deadlineError);
+    },
+  });
+  const queueHooks: QueueWaitHooks = {
+    onQueueWaitStart: () => budget.pause(),
+    onQueueWaitEnd: () => budget.resume(),
+  };
 
   // Deadline wrapper for the whole operation (honest deadline error, never hang)
   const run = async (): Promise<SearchResult[]> => {
@@ -1055,7 +1116,16 @@ export async function searchWeb(
     const queries = [query, ...variants];
 
     if (queries.length === 1) {
-      return searchSingleQuery(query, max, currentPage, enrich, resolvedIntent, budgetMs, budgetController.signal);
+      return searchSingleQuery(
+        query,
+        max,
+        currentPage,
+        enrich,
+        resolvedIntent,
+        budgetMs,
+        budget.signal,
+        queueHooks
+      );
     }
 
     // Variants run SEQUENTIALLY, not in parallel. Every render goes through one
@@ -1074,14 +1144,14 @@ export async function searchWeb(
       // silently partial) success. `break` here would merge whatever finished
       // so far and return it as a complete answer, hiding the expiry and
       // skipping the cheap fallback the outer race exists to provide.
-      if (budgetController.signal.aborted) {
+      if (budget.expired) {
         throw createDeadlineError(
           `deadline.hit: search timed out after ${budgetMs}ms (query: ${q})`
         );
       }
       try {
         perQueryResults.push(
-          await searchSingleQuery(q, max, currentPage, false, resolvedIntent, budgetMs, budgetController.signal)
+          await searchSingleQuery(q, max, currentPage, false, resolvedIntent, budgetMs, budget.signal, queueHooks)
         );
       } catch (e: unknown) {
         if (isDeadlineHitError(e)) throw e;
@@ -1116,34 +1186,17 @@ export async function searchWeb(
     return flatMerged.slice(0, max);
   };
 
-  const deadlineError = createDeadlineError(
-    `deadline.hit: search timed out after ${budgetMs}ms (query: ${query})`
-  );
-
-  let budgetTimer: ReturnType<typeof setTimeout> | null = null;
-  const budgetPromise = new Promise<SearchResult[]>((_, reject) => {
-    // Deliberately NOT unref()ed, matching the RenderQueue timer: a budget
-    // that can be starved of the event loop is not a budget. If this timer
-    // were the only referenced handle it would never fire, and the search
-    // would hang past its own deadline. The timer is always cleared in the
-    // finally below, so keeping it referenced costs nothing.
-    budgetTimer = setTimeout(() => {
-      // Abort first: the in-flight renders release the browser mutex instead of
-      // rendering on for another full budget after the caller gave up.
-      budgetController.abort();
-      reject(deadlineError);
-    }, budgetMs);
-  });
-
   try {
     return await Promise.race([run(), budgetPromise]);
   } catch (e) {
     // Deadline with zero data is the worst failure mode: try a cheap
     // browser-free fallback (plain HTTP engine pages) and return whatever
     // it yields as partial results. Only throw when fallback is empty too.
+    // The fallback gets ONE bounded slice, so a 1.5 s budget can no longer
+    // return after 6.5 s with two 8 s timeouts running past expiry.
     if (!isDeadlineHitError(e)) throw e;
     try {
-      const partial = await fetchCheapFallback(query, max);
+      const partial = await fetchCheapFallback(query, max, cheapFallbackSliceMs(budgetMs));
       if (partial.length > 0) {
         console.error(`[searchWeb] deadline.hit — returning ${partial.length} cheap-fallback partial results`);
         return partial;
@@ -1151,6 +1204,6 @@ export async function searchWeb(
     } catch { /* fall through to original error */ }
     throw e;
   } finally {
-    if (budgetTimer) clearTimeout(budgetTimer);
+    budget.dispose();
   }
 }

@@ -155,3 +155,19 @@ Sibling of `src/README.md`. Tool-level records live in `src/tools/DECISIONS.md`.
 **Consequences.** Firefox WebRTC cannot expose the host public IP or local/private interface addresses, while HTTP and SOCKS5 proxy routing plus the `127.0.0.1:4333` control channel remain intact. Sites that require real-time media lose WebRTC, which is the intended secure default for Browsh.
 
 **Rollback.** Remove the WebRTC preference block and its regression tests, rebuild the image, and reset the affected profile volume if old Firefox state must be discarded.
+
+## 2026-11-29 — `deadline.ts` and `version.ts` are the shared primitives
+
+**Context.** The search budget charged render-queue wait to the waiting caller, and the cheap fallback answered with a stale `User-Agent` (`2.3.2`) while the package was `2.9.2`.
+
+**Decision.** `src/deadline.ts` owns `DeadlineBudget` (pause/resume, refcounted, backstop timer) and `cheapFallbackSliceMs` (`clamp(budget/2, 250, 2000)`), so budget semantics and the post-expiry tail live in one place. `src/version.ts` owns `VERSION` and `USER_AGENT`; `server.ts` and every direct-axios call site import them, and `tests/version-single-source-tests.ts` ties `VERSION` to `package.json`.
+
+**Deferred (recorded, not changed here).** `fetch_web`, `fetch_web_batch` and `crawl_web` still charge queue wait to their own `deadline_ms`/`deadline_s`. The `QueueWaitHooks` surface is reusable for them; wiring it is a separate task because their deadlines are per-item or per-crawl and need their own acceptance tests.
+
+**Sequential tier-3 trade-off.** With one browser slot, sequential rendering costs no wall-clock throughput and buys exact per-search budget accounting plus queue depth 1. If a future backend supports multiple slots, this choice must be revisited.
+
+**Backstop funds one queue wait, by design.** The never-paused backstop is `budget + BROWSH_QUEUE_TIMEOUT_MS`, so it covers one full queue timeout rather than the sum of up to six sequential waits. A search that sits out several long waits can therefore be cut short after the backstop; the alternative is an unbounded wall clock. This is accepted: the queue timeout is 10 minutes by default and a single search cannot legitimately wait it out repeatedly.
+
+**Deadline timers stay referenced.** Both `DeadlineBudget` timers are deliberately not `unref()`ed. The project already recorded that an unreferenced deadline timer can be starved of the event loop and turns the budget into a no-op; that rule is unchanged here. Without it the backstop cannot guarantee termination when a `resume()` is lost. `dispose()` clears both timers on every exit path, so a completed call still holds nothing.
+
+**Rollback.** Revert the two modules and their imports; the regression suites fail as the signal.

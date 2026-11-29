@@ -7,6 +7,7 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import express, { type Request, type Response } from "express";
 import { browshManager } from "./browshManager.js";
+import { VERSION } from "./version.js";
 import { toFetchErrorMessage } from "./errors.js";
 import { applyProxyEnv, resolveProxyConfig } from "./proxyConfig.js";
 import {
@@ -71,9 +72,9 @@ const tools = [
     title: "Search the web — DonSeTch parity (multi-engine, intent, variants)",
     description:
       "Search the web through rendered search engines and return ranked results (title, url, snippet). " +
-      "Engines: DuckDuckGo HTML, Bing, Brave, Mojeek (concurrently) fused by cross-engine consensus. " +
+      "Engines: DuckDuckGo HTML, Bing, Brave, Mojeek, rendered one at a time (the browser has a single render slot) and fused by cross-engine consensus. " +
       "Use to discover pages, then feed URLs to fetch_web/extract_links. " +
-      "DonSeTch-parity: `query_variants` (up to 2 alternate formulations, searched in parallel), `intent` (auto/web/code/paper/news/entity selects verticals: GitHub, Wikipedia, arXiv, HN), `deadline_ms` (hard budget: on expiry with zero data returns cheap-fallback partials or an honest deadline.hit error, never a bare empty result). " +
+      "DonSeTch-parity: `query_variants` (up to 2 alternate formulations, searched sequentially), `intent` (auto/web/code/paper/news/entity selects verticals: GitHub, Wikipedia, arXiv, HN), `deadline_ms` (work budget: queue wait is excluded, on expiry with zero data returns cheap-fallback partials or an honest deadline.hit error, never a bare empty result). " +
       "When `deadline_ms` is omitted the search runs under `SEARCH_DEADLINE_MS` (default 900000 ms) and aborts its in-flight renders on expiry, so it never hangs past the budget. Engines that recently answered with a bot-block page are remembered and skipped for a short window, which keeps parallel variant searches from paying for dead tiers.",
     inputSchema: {
       type: "object",
@@ -82,9 +83,9 @@ const tools = [
         max_results: { type: "number", description: "Max results to return (1-30, default 10)" },
         page: { type: "number", description: "Result page (1-10, default 1); offsets are synthesized per engine" },
         enrich: { type: "boolean", description: "When true, top-3 snippets are replaced with fetched markdown (best-effort)" },
-        query_variants: { type: "array", items: { type: "string" }, description: "Optional alternate formulations of the same information need (max 2). Searched in parallel; results merged with dedup." },
+        query_variants: { type: "array", items: { type: "string" }, description: "Optional alternate formulations of the same information need (max 2). Searched sequentially; results merged with dedup." },
         intent: { type: "string", enum: ["auto", "web", "code", "paper", "news", "entity"], description: "auto (default) detects from query. code: adds GitHub vertical; paper: arXiv; news: HN; entity: Wikipedia; web: general only." },
-        deadline_ms: { type: "number", description: "Hard time budget in ms (500-1800000). Defaults to SEARCH_DEADLINE_MS (900000) when omitted, so a search always ends in results or an honest deadline error, never a silent hang." },
+        deadline_ms: { type: "number", description: "Work budget in ms (500-1800000): time spent waiting for the single render slot is excluded, and a never-paused backstop bounds wall clock at deadline_ms + BROWSH_QUEUE_TIMEOUT_MS. Defaults to SEARCH_DEADLINE_MS (900000) when omitted; on expiry in-flight renders are aborted and the call returns cheap-fallback partials or an honest deadline.hit error." },
       },
       required: ["query"],
     },
@@ -108,7 +109,7 @@ const tools = [
     name: "fetch_web_batch",
     title: "Fetch multiple web pages",
     description:
-      "Fetch up to 10 URLs in one call, reusing the render cache. Returns per-URL results; a failing " +
+      "Fetch up to 10 URLs sequentially, reusing the render cache. Returns per-URL results; a failing " +
       "URL does not fail the whole batch. deadline_ms is a per-item budget. focus/toc/section/archive/stitch " +
       "and other single-fetch options are not supported in batch.",
     inputSchema: {
@@ -139,7 +140,7 @@ const tools = [
         mode: { type: "string", enum: ["full", "map", "content"], description: "full (default): sitemap map + content, map: URL inventory only, content: skip sitemap, BFS from seed" },
         focus: { type: "string", description: "Relevance query: ranks frontier by keyword scoring and crawls only matching pages; fetched pages also filtered" },
         max_pages: { type: "number", description: "Max pages to fetch+extract (default 10, cap 200)" },
-        max_depth: { type: "number", description: "Max link depth from seed (default 2). 0 = seed only." },
+        max_depth: { type: "number", description: "Max link depth from seed (default 2 in full/content). 0 = seed only. In map mode it limits the inventory to that path depth below the seed; omitted = unlimited." },
         max_total_chars: { type: "number", description: "Total extracted-char budget across all pages (default 60000, range 4000-500000)" },
         per_page_max: { type: "number", description: "Max markdown chars per page (default 8000, range 400-40000)" },
         include_paths: { type: "array", items: { type: "string" }, description: "Path globs to include (e.g. [\"/docs/*\"]). Empty = all." },
@@ -263,7 +264,7 @@ async function createServer() {
   const server = new Server(
     {
       name: "blowsh-mcp",
-      version: "2.9.2",
+      version: VERSION,
     },
     {
       capabilities: { tools: {} },
