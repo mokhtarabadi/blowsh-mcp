@@ -1,9 +1,10 @@
 # Task 276: Minor release 2.10.0
 
-**File:** `tasks/qa/276-minor-release-2-10-0.md`
+**File:** `tasks/completed/276-minor-release-2-10-0.md`
 **Source:** manager
 **Type:** improvement
-**Status:** in-progress
+**Status:** closed
+**Finished:** 2026-11-30T09:44:53Z
 **Submitted:** 2026-11-30T09:27:35Z
 **Started:** 2026-11-30T08:57:56Z
 
@@ -97,152 +98,5 @@ The task is NOT done unless ALL of the following are true (unconditional, applie
 ## Factual Git Diff
 
 <!-- BEGIN_GIT_DIFF -->
-```diff
-diff --git a/AGENTS.md b/AGENTS.md
-index dc18d7a..eb56f20 100644
---- a/AGENTS.md
-+++ b/AGENTS.md
-@@ -2,7 +2,7 @@
-
- ## Project Overview
-
--blowsh-mcp is a Model Context Protocol (MCP) server that exposes Browsh — a fully JavaScript-capable terminal browser backed by headless Firefox — to AI agents. It renders any modern web page after full JS execution and returns plain text, HTML, or Markdown. Current version is 2.9.2 (see CHANGELOG.md); 2.0.0 added web search, link extraction, batch fetching, structured extraction, an SSRF guard, and a TTL render cache.
-+blowsh-mcp is a Model Context Protocol (MCP) server that exposes Browsh — a fully JavaScript-capable terminal browser backed by headless Firefox — to AI agents. It renders any modern web page after full JS execution and returns plain text, HTML, or Markdown. Current version is 2.10.0 (see CHANGELOG.md); 2.0.0 added web search, link extraction, batch fetching, structured extraction, an SSRF guard, and a TTL render cache.
-
- **Tech stack:** TypeScript 7 (strict, NodeNext ESM), Node.js >= 20.18, @modelcontextprotocol/sdk 1.30, zod 4, axios, cheerio, html2markdown CLI (external binary), Browsh CLI + Firefox (external binaries), Docker (multi-stage fat image).
-
-diff --git a/CHANGELOG.md b/CHANGELOG.md
-index ac5b290..21977eb 100644
---- a/CHANGELOG.md
-+++ b/CHANGELOG.md
-@@ -2,6 +2,8 @@
-
- ## [Unreleased]
-
-+## [2.10.0] - 2026-11-30
-+
- ### Fixed
-
- - `search_web` cold searches now cap each engine render at
-diff --git a/docs/architecture.md b/docs/architecture.md
-index 9799fe1..0df6646 100644
---- a/docs/architecture.md
-+++ b/docs/architecture.md
-@@ -38,7 +38,7 @@ blowsh-mcp/
- [MCP Client / AI Agent]
-       │  JSON-RPC (stdio)
-       ▼
--[MCP Server: blowsh-mcp 2.9.3]
-+[MCP Server: blowsh-mcp 2.10.0]
-    ├─ tools: fetch_web, search_web, crawl_web, extract_links, fetch_web_batch
-    ├─ assertSafeUrl()  ──►  SSRF blocklist (private/loopback/link-local)
-    ├─ pageCache (TTL)  ──►  repeated calls served without re-render
-@@ -56,7 +56,7 @@ blowsh-mcp/
-
- ### 3.1. MCP Server (`src/server.ts`)
-
--- Registers five tools (SDK 1.30 `ToolSchema`) — `fetch_web`, `search_web`, `crawl_web`, `extract_links`, `fetch_web_batch` — validates args with zod 4, routes to `src/tools/*`, wraps errors into `isError: true` responses. The reported version comes from `src/version.ts` and is 2.9.3 (matches package.json).
-+- Registers five tools (SDK 1.30 `ToolSchema`) — `fetch_web`, `search_web`, `crawl_web`, `extract_links`, `fetch_web_batch` — validates args with zod 4, routes to `src/tools/*`, wraps errors into `isError: true` responses. The reported version comes from `src/version.ts` and is 2.10.0 (matches package.json).
- - Transport: `StdioServerTransport` (line-delimited JSON-RPC).
- - Lifecycle: graceful SIGINT/SIGTERM/exit shutdown → `browshManager.shutdown()`.
-
-@@ -100,7 +100,7 @@ blowsh-mcp/
- ## 6. Deployment & Infrastructure
-
- - **Provider:** Any server with Docker; runs completely offline-of-host once the image is pulled.
--- **Distribution:** Prebuilt image on GitHub Container Registry — `ghcr.io/mokhtarabadi/blowsh-mcp:latest` (also tagged `2.9.3`, branch, semver, and `sha-<sha>`). Pull with `docker pull ghcr.io/mokhtarabadi/blowsh-mcp:latest`.
-+- **Distribution:** Prebuilt image on GitHub Container Registry — `ghcr.io/mokhtarabadi/blowsh-mcp:latest` (also tagged `2.10.0`, branch, semver, and `sha-<sha>`). Pull with `docker pull ghcr.io/mokhtarabadi/blowsh-mcp:latest`.
- - **CI/CD:** GitHub Actions (`.github/workflows/docker-publish.yml`) builds the Dockerfile and pushes to ghcr on `main` pushes and `v*` tags, with a container smoke test (MCP initialize → tools/list) before the run completes.
- - **Form factor:** MCP server over stdio by default (no listening port). Optional singleton modes share one supervised instance: streamable HTTP (`MCP_TRANSPORT=http`, default 127.0.0.1:8107) and legacy SSE (`MCP_TRANSPORT=sse`, default 127.0.0.1:8108). The Browsh HTTP port stays container-private.
-
-diff --git a/package-lock.json b/package-lock.json
-index 0b05c74..34ea9b4 100644
---- a/package-lock.json
-+++ b/package-lock.json
-@@ -1,12 +1,12 @@
- {
-   "name": "blowsh-mcp",
--  "version": "2.9.2",
-+  "version": "2.10.0",
-   "lockfileVersion": 3,
-   "requires": true,
-   "packages": {
-     "": {
-       "name": "blowsh-mcp",
--      "version": "2.9.2",
-+      "version": "2.10.0",
-       "license": "MIT",
-       "dependencies": {
-         "@modelcontextprotocol/sdk": "^1.30.0",
-diff --git a/package.json b/package.json
-index b5f15a2..3290a1c 100644
---- a/package.json
-+++ b/package.json
-@@ -1,6 +1,6 @@
- {
-   "name": "blowsh-mcp",
--  "version": "2.9.3",
-+  "version": "2.10.0",
-   "description": "An MCP server exposing Browsh (the JavaScript-capable terminal browser) to AIs and agents over the Model Context Protocol.",
-   "author": "Mohammad Reza Mokhtarabadi <mmokhtarabadi@gmail.com>",
-   "license": "MIT",
-diff --git a/src/version.ts b/src/version.ts
-index 849a28f..f4d6189 100644
---- a/src/version.ts
-+++ b/src/version.ts
-@@ -10,7 +10,7 @@
-  * asserts it equals `package.json`. If that test ever fails, bump this file,
-  * not the test.
-  */
--export const VERSION = "2.9.3";
-+export const VERSION = "2.10.0";
-
- /**
-  * Outbound User-Agent for every direct-axios request (cheap search fallback,
-diff --git a/tests/browser-tier-status-tests.ts b/tests/browser-tier-status-tests.ts
-index 142fdd9..cfc494a 100644
---- a/tests/browser-tier-status-tests.ts
-+++ b/tests/browser-tier-status-tests.ts
-@@ -216,7 +216,7 @@ async function main(): Promise<void> {
-     const fetchSource = fs.readFileSync(path.resolve(process.cwd(), "src/tools/fetchWeb.ts"), "utf8");
-     check(
-       "the preflight, stitch and render failures share archiveRescue",
--      (fetchSource.match(/archiveRescue\(key, opts\)/g) ?? []).length >= 3,
-+      (fetchSource.match(/archiveRescue\(key, opts, sink\)/g) ?? []).length >= 3,
-       "expected preflight, stitch and render paths to share archiveRescue"
-     );
-
-diff --git a/tests/version-single-source-tests.ts b/tests/version-single-source-tests.ts
-index 33da33e..9a3f829 100644
---- a/tests/version-single-source-tests.ts
-+++ b/tests/version-single-source-tests.ts
-@@ -39,13 +39,26 @@ function walk(dir: string): string[] {
-   });
- }
-
-+/** Numeric semver comparison — string comparison breaks at 2.10.x. */
-+function semverGt(a: string, b: string): boolean {
-+  const pa = a.split(".").map(Number);
-+  const pb = b.split(".").map(Number);
-+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-+    const da = pa[i] ?? 0;
-+    const db = pb[i] ?? 0;
-+    if (da > db) return true;
-+    if (da < db) return false;
-+  }
-+  return false;
-+}
-+
- function main(): void {
-   console.log("\n[version — one literal, tied to package.json]");
-
-   const pkg = JSON.parse(read("package.json")) as { version: string };
-   check("VERSION equals package.json version", pkg.version === VERSION, `${pkg.version} vs ${VERSION}`);
-   check("USER_AGENT reports the same version", USER_AGENT === `blowsh-mcp/${VERSION}`);
--  check("the version is newer than the release the issue reported", VERSION > "2.9.2", VERSION);
-+  check("the version is newer than the release the issue reported", semverGt(VERSION, "2.9.2"), VERSION);
-
-   console.log("\n[server — the reported version comes from the constant]");
-   const server = read("src/server.ts");
-```
+**Factual Git Diff:** Stored in Commit Hash: `1fc8aa77ec32dc8e36fb9426daeb28ecb91837f0`
 <!-- END_GIT_DIFF -->
