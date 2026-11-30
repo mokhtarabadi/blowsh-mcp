@@ -171,3 +171,31 @@ Sibling of `src/README.md`. Tool-level records live in `src/tools/DECISIONS.md`.
 **Deadline timers stay referenced.** Both `DeadlineBudget` timers are deliberately not `unref()`ed. The project already recorded that an unreferenced deadline timer can be starved of the event loop and turns the budget into a no-op; that rule is unchanged here. Without it the backstop cannot guarantee termination when a `resume()` is lost. `dispose()` clears both timers on every exit path, so a completed call still holds nothing.
 
 **Rollback.** Revert the two modules and their imports; the regression suites fail as the signal.
+
+## 2026-11-30 — Guard detection source, vocabulary, and visible notice
+
+- **Context:** A bot-wall served with HTTP 200 returned as clean success for `markdown`/`plain`. Detection ran on the converted payload, so structural signals could never match; challenge phrases were missing from the vocabulary; the trailer was html-only.
+- **Decision:** `detectGuard` normalizes input (Unicode punctuation folded, `<script>`/`<style>` bodies dropped, scan bounded, lowercased) and flags challenge copy on a single hit. `applyGuardNotice` attaches a type-appropriate visible marker. The fetch pipeline records the pre-conversion DOM in a per-call sink and scans that when available.
+- **Consequences:** Higher recall on walled pages, visible verdicts on every type. Precision cost on articles that quote challenge copy; detection remains advisory and kill-switchable.
+- **Rollback:** Revert `src/guard.ts` and `src/tools/fetchWeb.ts`; restore the ASCII-only marker list and the html-only trailer.
+
+## 2026-11-30 — QA hotfix: notice placement, cap accounting, cache-hit verdict
+
+- **Context:** The first cut of the guard notice broke three contracts. A prepended banner displaced the `MATCH`/`NO-MATCH` probe token. The payload could exceed `max_chars` by the banner length. A page-cache hit on a host with a cached verdict returned a structural-only wall unmarked, because the scan source is not cached.
+- **Decision:** `inlineGuardNotice` keeps a probe's leading token and rides the verdict at the end of line one. `fetchWeb` re-truncates text types after the notice and never re-truncates html. `GuardScanSink.fromCache` marks payloads read straight from the page cache, and only those receive the host-cached verdict marker.
+- **Consequences:** Every output path carries a verdict without changing a documented leading token. A selector-scoped fetch still scans the full DOM by design: the marker describes the page, not the slice.
+- **Rollback:** Drop `inlineGuardNotice`, the re-truncate, and the `fromCache` condition; the previous behaviour (banner everywhere, host cache silent) returns.
+
+## 2026-11-30 — QA hotfix 2: page-scoped guard verdicts, honest probe cap
+
+- **Context:** The first hotfix banked the host-scoped `guardVerdictCache` on page-cache hits. That answered the wrong question — "has this host ever served a wall?" not "was THIS page a wall?" — and bannered clean articles and PDFs on their second fetch, because a completely different page on the same host had flagged once. Two smaller defects rode along: probe responses bypassed `max_chars` (the probe branch returned before the truncate), and the inline notice fired whenever `must_contain` was set even though `processDomForType` computes no probe for `type: "html"`, injecting a marker into the DOCTYPE line.
+- **Decision:** A page-scoped `pageGuardVerdicts` Map keyed by the exact page cache key is the only source of a cache-hit marker; `guardVerdictCache` is observability-only. `attachGuardNotice` is a pure helper that selects the probe shape on the real `MATCH`/`NO-MATCH` token, not on `must_contain` alone, and re-truncates every non-html type including probes.
+- **Consequences:** Two consecutive fetches of an identical clean page now return identical payloads. A structural-only wall (form plus weak words, no challenge copy) served from the page cache still requires the page verdict — which exists only if the render that populated the cache flagged it, which is the exact page that mattered.
+- **Rollback:** Drop `pageGuardVerdicts`, restore the `cached?.guarded && sink.fromCache` fallback, and remove the probe re-truncate; the host-contamination regression returns, which is the signal.
+
+## 2026-11-30 — Code review postfix: linear script strip in normalizeGuardInput
+
+- **Context:** The per-tag `<script>`/`<style>` strip required a closing tag, so a body with many unclosed openers rescanned to end-of-string from every start position — quadratic inside the 400k window. The guard pass runs in `fetchWeb` after `fetchWebNoGuard` returns, so `deadline_ms` never covered that cost.
+- **Decision:** One pattern for both tag kinds, with `(?:<\/\1\s*>|$)` as the body terminator. An unclosed tag consumes the remainder in a single step and keeps its opening form, matching how the HTML parser treats it.
+- **Consequences:** The strip is linear on any input the 400k cap admits. Content after an unclosed `<script>` no longer contributes weak words, which is a precision gain and is pinned by the `unclosed script body is dropped from the scan` test.
+- **Rollback:** Restore the two per-tag lazy patterns; that test fails as the signal.

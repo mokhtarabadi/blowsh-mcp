@@ -124,3 +124,31 @@ The invariant is asserted in `tests/search-timeout-hardening-tests.ts` (the `tim
 **Consequences.** Map output is stable and always contains the seed. A large SPA shell that lost its content fails honestly instead of returning nav chrome.
 
 **Rollback.** Restore the sitemap-order loop and drop the chrome-only predicate; `tests/crawl-map-scope-tests.ts` and `tests/chrome-only-extraction-tests.ts` fail as the signal.
+
+## 2026-11-30 — fetchWeb records the pre-conversion source for guard scanning
+
+- **Context:** `fetchWeb` scanned the final payload. For markdown/plain that payload is post-conversion text, which has no challenge structure.
+- **Decision:** `RenderResult.guardScan` carries the rendered DOM (or raw HTTP body); `fetchWebInner`/`fetchWebNoGuard`/`archiveRescue` thread a single `GuardScanSink`, and `fetchWeb` scans `sink.scan ?? out`. The notice is attached after the cache read so cached content stays clean.
+- **Consequences:** One out-parameter across eight return sites instead of a cache-contract change. The Browsh PLAIN fast path still has no DOM and relies on the content scan.
+- **Rollback:** Revert the sink threading and the `RenderResult` field; detection falls back to the converted payload.
+
+## 2026-11-30 — guardScanSource seam and cache-hit provenance
+
+- **Context:** The DOM-versus-payload decision lived inline in `fetchWeb` with no test seam, so the central claim of task 274 was asserted only by reading the diff.
+- **Decision:** `guardScanSource(scan, served)` is exported and used by `fetchWeb`; `GuardScanSink.fromCache` records that the payload came from the page cache.
+- **Consequences:** The wiring is covered by a unit test without a live fetch. A cache hit is distinguishable from a fresh render, which is what makes the host-verdict fallback safe.
+- **Rollback:** Inline `sink.scan ?? out` again and drop the flag; the guard wiring tests fail as the signal.
+
+## 2026-11-30 — pageGuardVerdicts, attachGuardNotice, and the page key on the sink
+
+- **Context:** Every path that read or wrote the page cache knew the key but never surfaced it. The guard pass had no way to say "this verdict belongs to this page", which is exactly how the cache-hit fallback drifted to the host level.
+- **Decision:** `GuardScanSink.pageKey` is set on all seven page-cache paths (PDF hit, PDF fresh, `archiveRescue`, `archive=only`, normal hit, fresh render, stitch). `fetchWeb` records a fresh flag under `sink.pageKey` and reads a cache-hit flag from the same key. `attachGuardNotice` consolidates the shape-and-cap rules behind one pure, exported function.
+- **Consequences:** The cache-hit verdict and the render verdict are identified by the same object, so the two can never disagree. Probe responses honor `max_chars`. The `attachGuardNotice` unit tests cover the shape contract without a live fetch.
+- **Rollback:** Revert the sink field, the Map, and the helper; the guard wiring tests fail as the signal.
+
+## 2026-11-30 — Code review postfix: page-verdict lifecycle, pdf cap exemption
+
+- **Context:** Two gaps survived the second hotfix. `pageGuardVerdicts` has no TTL while `pageCache` expires, so a page that flagged once kept its verdict after the wall was lifted: the clean render wrote nothing, and the next cache hit read the stale verdict and bannered clean content. Separately, `attachGuardNotice` re-truncated `pdf`, a path that never applies `max_chars`.
+- **Decision:** A fresh, non-cache render deletes any page verdict for its key before the guarded branch runs; a cache hit never deletes, because that verdict is its only evidence. `pdf` joins `html` as re-truncation-exempt, for a different reason: html would lose its marker, pdf was never capped to begin with.
+- **Consequences:** The false-positive window across a cache expiry closes without a TTL sweep. PDF payloads keep the length guarantee `fetchWebInner` already makes. Both are pinned by `attachGuardNotice never truncates a pdf payload`; the verdict-clearing line remains wiring-only, with no seam short of a live fetch.
+- **Rollback:** Drop the delete line and remove the pdf exemption; the pdf assertion fails as the signal, and the stale-verdict window reopens.

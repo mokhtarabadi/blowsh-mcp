@@ -25,11 +25,12 @@ import { FetchError, createDeadlineError } from "../errors.js";
 import { USER_AGENT } from "../version.js";
 import {
   detectGuard,
-  guardTrailer,
-  guardVerdictCache,
+  applyGuardNotice,
+  inlineGuardNotice,
   cacheGuardVerdict,
   logGuardFetch,
 } from "../guard.js";
+import type { GuardKind, GuardVerdict } from "../guard.js";
 import axios from "axios";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -90,6 +91,117 @@ export interface RenderResult {
   domChars: number;
   /** Renderer branch label used in the empty-extraction diagnostic. */
   source: string;
+  /**
+   * Pre-conversion source for bot-guard scanning: the rendered DOM on browser
+   * paths, the raw HTTP body on HTTP paths. Omitted only when the produced
+   * content is already the richest source available (Browsh terminal text).
+   */
+  guardScan?: string;
+}
+
+/**
+ * Per-page guard verdicts, keyed by the exact settleKey'd page cache key.
+ *
+ * Exists because the host-scoped verdict cache cannot answer the only
+ * question a cache hit asks: "was THIS page a wall?" A host verdict answers
+ * "has this host ever served a wall?", and applying that to every page on the
+ * host is a false positive on clean articles. This map records the verdict
+ * under the same key as the page it describes, so the notice a cache hit
+ * attaches is exactly the verdict that render produced.
+ *
+ * Bounded at MAX_PAGE_GUARD_VERDICTS, oldest evicted first; the same cap
+ * philosophy as `cacheGuardVerdict`. In-memory only, matching `pageCache`
+ * lifetime — a restart drops both together, so there is no stale-verdict
+ * window across processes.
+ */
+export const pageGuardVerdicts = new Map<string, GuardVerdict>();
+const MAX_PAGE_GUARD_VERDICTS = 1000;
+
+/**
+ * Record a guard verdict under a page cache key.
+ *
+ * Exported so the scoping contract — page not host — is assertable without a
+ * live fetch. The whole point of this cache is the invariant that a verdict
+ * keyed for `/wall` does not leak to `/article` on the same host.
+ */
+export function cachePageGuardVerdict(pageKey: string, verdict: GuardVerdict): void {
+  while (pageGuardVerdicts.size >= MAX_PAGE_GUARD_VERDICTS) {
+    const oldest = pageGuardVerdicts.keys().next().value;
+    if (oldest === undefined) break;
+    pageGuardVerdicts.delete(oldest);
+  }
+  pageGuardVerdicts.set(pageKey, verdict);
+}
+
+/**
+ * Attach the guard verdict to a payload, honoring BOTH contracts of the fetch:
+ * a probe response keeps `MATCH`/`NO-MATCH` on line one, and `max_chars` stays
+ * a hard cap for `markdown`/`plain` and probe responses (`html` and `pdf` are exempt).
+ *
+ * Exported so those two rules are testable without a live fetch.
+ *
+ * @param out   Served payload; may or may not be a probe response.
+ * @param host  Hostname used in the marker text.
+ * @param kind  Detected guard kind, used in the marker text.
+ * @param opts  The shape/cap contract from the fetch options.
+ */
+export function attachGuardNotice(
+  out: string,
+  host: string,
+  kind: GuardKind,
+  opts: Pick<FetchWebOptions, "type" | "must_contain" | "max_chars">
+): string {
+  // Probe shape requires BOTH a must_contain request AND a payload that
+  // actually begins with the machine token. Checking `must_contain` alone is
+  // wrong: `processDomForType` does not compute a probe for `type: "html"`, so
+  // an html payload with `must_contain` set still begins with `<!DOCTYPE html>`
+  // and an inline note would land inside the DOCTYPE line.
+  const isProbe = Boolean(opts.must_contain) && /^(NO-)?MATCH /.test(out);
+  const noticed = isProbe
+    ? inlineGuardNotice(out, host, kind)
+    : applyGuardNotice(out, host, kind, opts.type);
+  // Re-truncate after a prepended/inline marker so the cap stays honest —
+  // including the probe path, which previously bypassed it. Two types are
+  // exempt. `html`: the trailer is appended after the body, and cutting the
+  // tail would drop the marker that IS the payload contract. `pdf`: that path
+  // never applies `max_chars` at all (`fetchWebInner` returns the extractor
+  // text untruncated), so cutting here would silently shorten a payload the
+  // caller was promised in full.
+  const truncatable = opts.type !== "html" && opts.type !== "pdf";
+  return truncatable && opts.max_chars ? truncate(noticed, opts.max_chars) : noticed;
+}
+
+/**
+ * Out-parameter for the bot-guard scan source.
+ *
+ * The pipeline knows the DOM (or the raw archive body) at the moment it
+ * renders, but the guard pass runs in `fetchWeb` after truncation, transforms
+ * and cache writes. One mutable holder threads that source out without
+ * rewriting the eight string-returning branches of `fetchWebInner`.
+ */
+interface GuardScanSink {
+  /** Best available pre-conversion source; unset when none is richer. */
+  scan?: string;
+  /**
+   * True when the served payload came straight from the page cache, so no
+   * fresh scan source exists for this call. This is the only case where the
+   * per-PAGE verdict recorded when the cache was populated is consulted. The
+   * per-host verdict is observability only: it never drives a notice.
+   */
+  fromCache?: boolean;
+  /**
+   * Page-cache key for the clean, un-transformed payload this fetch is serving.
+   *
+   * Set on all seven paths that touch the page cache: the PDF cache hit, the
+   * fresh PDF extract, `archiveRescue`, `archive=only`, the normal cache hit,
+   * the fresh render, and the stitch branch. Absent only when the fetch failed
+   * before reaching the cache.
+   *
+   * The guard pass uses it to read and write a verdict scoped to THIS page,
+   * never to the host: a verdict written for `/wall` must not resolve for
+   * `/article` on the same host.
+   */
+  pageKey?: string;
 }
 
 /** Stable machine-readable code for a render that produced no usable text. */
@@ -816,11 +928,15 @@ async function fetchStitchedMarkdown(seedUrl: string, opts: FetchWebOptions, see
  * drift apart: gating the preflight outside this rescue silently retired
  * dead-link resurrection for 404s.
  */
-async function archiveRescue(key: string, opts: FetchWebOptions): Promise<string | null> {
+async function archiveRescue(key: string, opts: FetchWebOptions, sink: GuardScanSink): Promise<string | null> {
   const snap = await fetchWaybackSnapshot(opts.url);
   if (!snap) return null;
+  // An archived snapshot is raw HTML: it carries the same structural markers a
+  // live render would, so it is a valid guard scan source.
+  sink.scan = snap.html;
   const rawProcessed = await processArchiveSnapshot(snap, opts);
   pageCache.set(key, rawProcessed);
+  sink.pageKey = key;
   let processed = rawProcessed;
   if (opts.offset) processed = applyOffset(processed, opts.offset);
   if (opts.links === false) processed = stripLinks(processed);
@@ -832,7 +948,7 @@ async function archiveRescue(key: string, opts: FetchWebOptions): Promise<string
   return truncate(processed, opts.max_chars);
 }
 
-async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
+async function fetchWebInner(opts: FetchWebOptions, sink: GuardScanSink): Promise<string> {
   const { url, type, selector, max_chars, wait_ms, archive, offset, since_last, links, media } = opts;
   validateUrl(url);
   await assertSafeUrl(url);
@@ -846,6 +962,9 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
     const pdfKey = cacheKey(url, "pdf");
     const cached = pageCache.get(pdfKey);
     if (cached) {
+      // Served from cache: no fresh scan source for the guard pass.
+      sink.fromCache = true;
+      sink.pageKey = pdfKey;
       let out = cached;
       // offset for PDF text as well?
       if (offset) out = applyOffset(out, offset);
@@ -861,6 +980,7 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
     // cached or returned as a success.
     guardEmptyExtraction(text, { url, type: "pdf", domChars: 0, source: "pdf-pdftotext" });
     pageCache.set(pdfKey, text);
+    sink.pageKey = pdfKey;
     let out = text;
     if (offset) out = applyOffset(out, offset);
     if (since_last) {
@@ -874,10 +994,12 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
   if (archive === "only") {
     const snap = await fetchWaybackSnapshot(url);
     if (!snap) throw new FetchError(`archive.stale: no Wayback snapshot for ${url} [archive=only]`, { url });
+    sink.scan = snap.html;
     const rawArchived = await processArchiveSnapshot(snap, opts);
     // Cache clean rendered content BEFORE slicing transforms (offset/since_last/links/media/truncate)
     const archKey = cacheKey(url, `archive-only|${settleKey(opts)}`);
     pageCache.set(archKey, rawArchived);
+    sink.pageKey = archKey;
     // Slicing/transforms happen on read path after cache retrieval
     let processed = rawArchived;
     if (offset) processed = applyOffset(processed, offset);
@@ -893,6 +1015,9 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
   const key = cacheKey(url, settleKey(opts));
   const cached = pageCache.get(key);
   if (cached) {
+    // Served from cache: no fresh scan source for the guard pass.
+    sink.fromCache = true;
+    sink.pageKey = key;
     let out = cached;
     if (offset) out = applyOffset(out, offset);
     if (since_last) {
@@ -915,7 +1040,7 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
     preflight = await preflightStatus(opts);
   } catch (e) {
     if (archive === "auto" && isHardFailure(e)) {
-      const rescued = await archiveRescue(key, opts);
+      const rescued = await archiveRescue(key, opts, sink);
       if (rescued !== null) return rescued;
     }
     throw e;
@@ -932,6 +1057,7 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
       guardEmptyExtraction(rawStitched, { url, type, domChars: 0, source: "stitch" });
       // Cache clean rendered content BEFORE slicing transforms
       pageCache.set(key, rawStitched);
+      sink.pageKey = key;
       // Slicing/transforms happen on read path after cache retrieval
       let stitched = rawStitched;
       if (offset) stitched = applyOffset(stitched, offset);
@@ -947,7 +1073,7 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
       // links/media/offset handling cannot drift between the stitch flow and
       // the render flow.
       if (archive === "auto" && isHardFailure(e)) {
-        const rescued = await archiveRescue(key, opts);
+        const rescued = await archiveRescue(key, opts, sink);
         if (rescued !== null) return rescued;
       }
       throw e;
@@ -955,9 +1081,15 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
   }
 
   try {
-    const rawRendered = await render(opts, preflight);
+    const rendered = await render(opts, preflight);
+    // The DOM the markdown/plain payload was converted from is the only place a
+    // challenge page's structural markers survive. Record it for the guard pass
+    // in `fetchWeb`, which runs after truncation and after the cache write.
+    if (rendered.guardScan) sink.scan = rendered.guardScan;
+    const rawRendered = rendered.content;
     // Cache clean rendered content BEFORE slicing transforms (offset/since_last/links/media/truncate)
     pageCache.set(key, rawRendered);
+    sink.pageKey = key;
     // Slicing/transforms happen on read path after cache retrieval
     let result = rawRendered;
     if (offset) result = applyOffset(result, offset);
@@ -970,7 +1102,7 @@ async function fetchWebInner(opts: FetchWebOptions): Promise<string> {
     return truncate(result, max_chars);
   } catch (e) {
     if (archive === "auto" && isHardFailure(e)) {
-      const rescued = await archiveRescue(key, opts);
+      const rescued = await archiveRescue(key, opts, sink);
       if (rescued !== null) return rescued;
     }
     throw e;
@@ -990,7 +1122,10 @@ export async function fetchWeb(opts: FetchWebOptions): Promise<string> {
     if (opts.tier !== "1" && opts.type !== "pdf") {
       await browshManager.awaitWarmup();
     }
-    const out = await fetchWebNoGuard(opts);
+    // Written by the pipeline when it captured a richer source than the final
+    // payload (the rendered DOM, or the raw archive snapshot).
+    const sink: GuardScanSink = {};
+    const out = await fetchWebNoGuard(opts, sink);
     const elapsedMs = Date.now() - startedAt;
     // Advisory-only guard detection on the served slice (never throws,
     // never changes routing). GUARD_DETECT=0 kills detection + trailer.
@@ -998,19 +1133,44 @@ export async function fetchWeb(opts: FetchWebOptions): Promise<string> {
       logGuardFetch(host, { guarded: false, kind: null, signals: [] }, elapsedMs);
       return out;
     }
-    const live = detectGuard(out);
-    const cached = guardVerdictCache.get(host);
+    // Scan the pre-conversion source when one was captured. A markdown or plain
+    // payload has dropped the forms, iframes and sitekeys a challenge page is
+    // built from, so scanning the converted text alone can never see them.
+    const live = detectGuard(guardScanSource(sink.scan, out));
+    const withNotice = (kind: GuardKind): string => attachGuardNotice(out, host, kind, opts);
+    // A fresh render supersedes any verdict recorded for this page earlier in
+    // the process. `pageCache` expires its entries; `pageGuardVerdicts` does
+    // not. Without this line a page that flagged once keeps its verdict after
+    // the wall is lifted: the clean render writes nothing, and the next cache
+    // hit reads the stale verdict and banners clean content — the exact false
+    // positive the page-scoped design exists to prevent. A cache hit must NOT
+    // clear: that verdict is the only evidence the hit has.
+    if (!sink.fromCache && sink.pageKey) pageGuardVerdicts.delete(sink.pageKey);
     if (live.guarded) {
+      // Two different audiences, two different keys. The host verdict is
+      // observability only: it says "this host has served walls", and is never
+      // used to decide whether to banner. The page verdict is the decision,
+      // keyed to the exact page this payload came from.
       cacheGuardVerdict(host, live);
+      if (sink.pageKey) cachePageGuardVerdict(sink.pageKey, live);
       logGuardFetch(host, live, elapsedMs);
-      // Trailer is an HTML comment: emit ONLY for HTML output so plain /
-      // markdown / pdf consumers never see comment noise. Cache + JSON log
-      // still apply to every type.
-      return opts.type === "html" ? out + guardTrailer(host, live.kind!) : out;
+      // Every type carries a visible verdict: the HTML-comment trailer for
+      // markup, a prepended banner for markdown/plain, an inline note for a
+      // probe. The notice is attached AFTER the cache read, so cached content
+      // stays clean and a repeat fetch never accumulates duplicate markers.
+      return withNotice(live.kind!);
     }
-    if (cached?.guarded) {
-      logGuardFetch(host, { guarded: true, kind: cached.kind, signals: ["recovered"] }, elapsedMs);
-      return out;
+    // A cache hit has no fresh scan source. The only fallback is the verdict
+    // recorded for THIS page when the cache was populated — never the host
+    // verdict. A host that flagged any page must not banner clean articles or
+    // PDFs on the same host: that is a visible state change between two
+    // consecutive fetches of identical clean content.
+    if (sink.fromCache && sink.pageKey) {
+      const pageVerdict = pageGuardVerdicts.get(sink.pageKey);
+      if (pageVerdict?.guarded) {
+        logGuardFetch(host, { guarded: true, kind: pageVerdict.kind, signals: ["page-cache"] }, elapsedMs);
+        return withNotice(pageVerdict.kind!);
+      }
     }
     logGuardFetch(host, live, elapsedMs);
     return out;
@@ -1018,6 +1178,27 @@ export async function fetchWeb(opts: FetchWebOptions): Promise<string> {
     logGuardFetch(host, { guarded: false, kind: null, signals: ["error"] }, Date.now() - startedAt);
     throw e;
   }
+}
+
+/**
+ * Pick the text the guard detector scans.
+ *
+ * The pre-conversion source wins whenever the pipeline captured one: a
+ * markdown or plain payload has already lost the forms, iframes, password
+ * fields and sitekeys a challenge page is built from, so scanning the served
+ * text alone can never see them.
+ *
+ * Falls back to the served payload on the paths that never hold a richer
+ * source: Browsh terminal text (`fetchPlain` returns no DOM) and a page-cache
+ * hit (no render ran). In that second case `GuardScanSink.fromCache` is set and
+ * the per-page verdict recorded when the cache was populated becomes the only
+ * available evidence.
+ *
+ * Exported so the wiring is assertable without a live fetch — the central claim
+ * of this fix previously had no test seam.
+ */
+export function guardScanSource(scan: string | undefined, served: string): string {
+  return scan ?? served;
 }
 
 function hostOf(url: string): string {
@@ -1028,7 +1209,7 @@ function hostOf(url: string): string {
   }
 }
 
-async function fetchWebNoGuard(opts: FetchWebOptions): Promise<string> {
+async function fetchWebNoGuard(opts: FetchWebOptions, sink: GuardScanSink): Promise<string> {
   // deadline_ms wrapper — honest deadline.hit error, never silent hang.
   // NOTE: a deadline.hit message contains "timed out", not "timeout", so
   // isHardFailure() stays false and archive=auto never rescues it (documented).
@@ -1038,11 +1219,11 @@ async function fetchWebNoGuard(opts: FetchWebOptions): Promise<string> {
     const ms = Math.max(500, Math.min(MAX_DEADLINE_MS, opts.deadline_ms));
     const deadlineError = createDeadlineError(`deadline.hit: fetch timed out after ${ms}ms for ${opts.url}`, opts.url);
     return Promise.race([
-      fetchWebInner(opts),
+      fetchWebInner(opts, sink),
       new Promise<string>((_, reject) => setTimeout(() => reject(deadlineError), ms)),
     ]);
   }
-  return fetchWebInner(opts);
+  return fetchWebInner(opts, sink);
 }
 
 async function processArchiveSnapshot(snap: WaybackSnapshot, opts: FetchWebOptions): Promise<string> {
@@ -1073,7 +1254,7 @@ async function processArchiveSnapshot(snap: WaybackSnapshot, opts: FetchWebOptio
 }
 
 /** Renders, polling until stable when wait_ms > 0. */
-async function render(opts: FetchWebOptions, preflight?: SniffResult | null): Promise<string> {
+async function render(opts: FetchWebOptions, preflight?: SniffResult | null): Promise<RenderResult> {
   const { wait_ms } = opts;
   const deadline = (wait_ms ?? 0) > 0 ? Date.now() + wait_ms! : 0;
 
@@ -1096,7 +1277,10 @@ async function render(opts: FetchWebOptions, preflight?: SniffResult | null): Pr
     source: current.source,
     chromeOnlyEligible: chromeOnlyEligible(opts),
   });
-  return current.content;
+  // Return the whole result: `guardScan` carries the DOM the payload was
+  // converted from, which is the only place a challenge page's structural
+  // markers survive once markdown/plain conversion has stripped them.
+  return current;
 }
 
 async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null): Promise<RenderResult> {
@@ -1141,10 +1325,11 @@ async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null)
           content: `${probe.verdict} for "${opts.must_contain}" (${url})\n\n${excerpts}`,
           domChars: text.length,
           source: "http-direct-probe",
+          guardScan: text,
         };
       }
       // links/media not relevant for non-HTML (JSON/text)
-      return { content: truncate(text, opts.max_chars), domChars: text.length, source: "http-direct" };
+      return { content: truncate(text, opts.max_chars), domChars: text.length, source: "http-direct", guardScan: text };
     } catch (e) {
       // Axios throws ERR_BAD_RESPONSE when maxContentLength is exceeded.
       if (axios.isAxiosError(e) && e.code === "ERR_BAD_RESPONSE") {
@@ -1177,11 +1362,11 @@ async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null)
       if (!isHtml) {
         let text = String(res.data);
         if (opts.focus) text = focusFilter(text, opts.focus);
-        return { content: text, domChars: text.length, source: "http-only" };
+        return { content: text, domChars: text.length, source: "http-only", guardScan: text };
       }
       // For HTML via HTTP-only, convert directly without Browsh (may miss JS content — honest limitation of tier 1)
       const dom = String(res.data);
-      return { content: await processDomForType(dom, url, opts), domChars: dom.length, source: "http-only-dom" };
+      return { content: await processDomForType(dom, url, opts), domChars: dom.length, source: "http-only-dom", guardScan: dom };
     } catch (e) {
       if (e instanceof FetchError) throw e;
       throw new FetchError(`tier 1: HTTP-only fetch failed for ${url}: ${e instanceof Error ? e.message : String(e)}`, { url });
@@ -1190,8 +1375,10 @@ async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null)
 
   // plain without selector and without enhanced params → Browsh terminal text (fast path)
   if (type === "plain" && !selector && !opts.toc && !opts.section && !opts.focus && !opts.must_contain) {
-    // Terminal text path: no DOM is captured, so domChars stays 0 and the
-    // guard reports the renderer branch honestly.
+    // Terminal text path: Browsh PLAIN mode captures no DOM, so there is no
+    // richer source than the produced content itself. The content scan in
+    // `fetchWeb` remains the detector for this path (strong markers and
+    // challenge copy both survive terminal rendering).
     return { content: await browshManager.fetchPlain(url), domChars: 0, source: "browsh-plain" };
   }
 
@@ -1202,7 +1389,7 @@ async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null)
   // For simple html/plains without enhanced params, keep legacy fast logic but reuse processor for consistency.
   const hasEnhanced = opts.toc || opts.section || opts.focus || opts.must_contain || opts.links === false || opts.media === false;
   if (hasEnhanced) {
-    return { content: await processDomForType(dom, url, opts), domChars: dom.length, source: "browsh-dom" };
+    return { content: await processDomForType(dom, url, opts), domChars: dom.length, source: "browsh-dom", guardScan: dom };
   }
 
   if (type === "html") {
@@ -1211,9 +1398,9 @@ async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null)
       if (html === null) {
         throw new FetchError(`CSS selector '${selector}' matched nothing`, { url });
       }
-      return { content: html, domChars: dom.length, source: "browsh-html-selector" };
+      return { content: html, domChars: dom.length, source: "browsh-html-selector", guardScan: dom };
     }
-    return { content: dom, domChars: dom.length, source: "browsh-html" };
+    return { content: dom, domChars: dom.length, source: "browsh-html", guardScan: dom };
   }
 
   if (type === "markdown") {
@@ -1231,12 +1418,12 @@ async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null)
       source = extractMainHtml(dom);
     }
     if (selector) {
-      return { content: await html2markdownConvert(source, { domain: url }), domChars: dom.length, source: sourceLabel };
+      return { content: await html2markdownConvert(source, { domain: url }), domChars: dom.length, source: sourceLabel, guardScan: dom };
     }
     // No selector: readability can narrow to an empty shell, so allow the
     // single full-DOM retry before the exit guard fails the page loudly.
     const converted = await convertMarkdownWithRetry(source, dom, url, sourceLabel);
-    return { content: converted.markdown, domChars: dom.length, source: converted.source };
+    return { content: converted.markdown, domChars: dom.length, source: converted.source, guardScan: dom };
   }
 
   // plain + selector → extract text from the rendered DOM (enhanced case already handled)
@@ -1244,7 +1431,7 @@ async function renderOnce(opts: FetchWebOptions, preflight?: SniffResult | null)
   if (text === null) {
     throw new FetchError(`CSS selector '${selector}' matched nothing`, { url });
   }
-  return { content: text, domChars: dom.length, source: "browsh-plain-selector" };
+  return { content: text, domChars: dom.length, source: "browsh-plain-selector", guardScan: dom };
 }
 
 function settleKey(o: FetchWebOptions): string {

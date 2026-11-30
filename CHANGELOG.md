@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `fetch_web` now detects bot-wall/challenge pages served with HTTP 200 on the
+  pre-conversion DOM and reports the verdict on every output type. `markdown`
+  and `plain` payloads previously returned the wall as a clean success.
+- Guard notices keep `max_chars` and the `MATCH`/`NO-MATCH` probe token intact
+  (`markdown`/`plain` and probe responses are re-truncated; `pdf` is never
+  shortened), and a page flagged on its previous render now carries a visible
+  marker when served from the page cache. The verdict is page-scoped and a
+  fresh clean render clears it, so a host that flagged any page no longer
+  taints every other page on it.
+
 ## [2.9.3] - 2026-11-29
 
 ### Fixed
