@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.10.0] - 2026-11-30
+
 ### Fixed
 
 - `search_web` cold searches now cap each engine render at

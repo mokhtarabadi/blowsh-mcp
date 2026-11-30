@@ -39,13 +39,26 @@ function walk(dir: string): string[] {
   });
 }
 
+/** Numeric semver comparison — string comparison breaks at 2.10.x. */
+function semverGt(a: string, b: string): boolean {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const da = pa[i] ?? 0;
+    const db = pb[i] ?? 0;
+    if (da > db) return true;
+    if (da < db) return false;
+  }
+  return false;
+}
+
 function main(): void {
   console.log("\n[version — one literal, tied to package.json]");
 
   const pkg = JSON.parse(read("package.json")) as { version: string };
   check("VERSION equals package.json version", pkg.version === VERSION, `${pkg.version} vs ${VERSION}`);
   check("USER_AGENT reports the same version", USER_AGENT === `blowsh-mcp/${VERSION}`);
-  check("the version is newer than the release the issue reported", VERSION > "2.9.2", VERSION);
+  check("the version is newer than the release the issue reported", semverGt(VERSION, "2.9.2"), VERSION);
 
   console.log("\n[server — the reported version comes from the constant]");
   const server = read("src/server.ts");

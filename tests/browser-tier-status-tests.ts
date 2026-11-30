@@ -216,7 +216,7 @@ async function main(): Promise<void> {
     const fetchSource = fs.readFileSync(path.resolve(process.cwd(), "src/tools/fetchWeb.ts"), "utf8");
     check(
       "the preflight, stitch and render failures share archiveRescue",
-      (fetchSource.match(/archiveRescue\(key, opts\)/g) ?? []).length >= 3,
+      (fetchSource.match(/archiveRescue\(key, opts, sink\)/g) ?? []).length >= 3,
       "expected preflight, stitch and render paths to share archiveRescue"
     );
 
