@@ -5,7 +5,12 @@ import { browshManager, BROWSH_QUEUE_TIMEOUT_MS, type QueueWaitHooks } from "../
 import { assertSafeUrl } from "../ssrf.js";
 import { FetchError, createDeadlineError, isDeadlineHitError } from "../errors.js";
 import { TtlCache } from "../cache.js";
-import { DeadlineBudget, CHEAP_FALLBACK_MIN_MS, cheapFallbackSliceMs } from "../deadline.js";
+import {
+  DeadlineBudget,
+  CHEAP_FALLBACK_MIN_MS,
+  CHEAP_FALLBACK_MAX_MS,
+  cheapFallbackSliceMs,
+} from "../deadline.js";
 import { USER_AGENT } from "../version.js";
 import { fetchWeb } from "./fetchWeb.js";
 
@@ -127,6 +132,137 @@ export function isBreakerArmed(ids: readonly string[] = ENGINE_IDS): boolean {
 /** Clears the remembered blocked engines (test seam). */
 export function resetBlockedEngines(): void {
   blockedEngines.clear();
+}
+
+/**
+ * Hard ceiling for one engine render, in milliseconds.
+ *
+ * A single engine must never consume the whole search budget: a blocked Google
+ * that renders for 180 s is the difference between a 15 s search and a hang.
+ * 8 s sits well above every measured organic render on this host, so a cap at
+ * this value only ever bites on a genuinely slow or walled engine.
+ */
+export const MAX_ENGINE_CAP_MS = 8_000;
+
+/**
+ * Below this remaining-budget value no render is worth starting.
+ *
+ * A render that is given less than this cannot realistically return a DOM
+ * before the cap fires, so paying for it only delays the cheap HTTP fallback
+ * that could still answer. The 1.5 s floor matches the smallest budget the
+ * schema accepts in practice (`deadline_ms: 1500`), where the fallback is
+ * already the path that wins.
+ */
+export const MIN_USEFUL_RENDER_MS = 1_500;
+
+/**
+ * How many distinct engines must return the same URL before the pool may stop.
+ *
+ * Two engines agreeing is the consensus signal this pool exists to produce.
+ * One engine alone is not agreement, so the pool keeps looking for a second.
+ */
+export const EARLY_EXIT_MIN_AGREEMENT = 2;
+
+/**
+ * Per-engine render cap: half the remaining budget, clamped to the hard ceiling.
+ *
+ * The halving is load-bearing arithmetic, not tuning. Each render is charged at
+ * most `floor(remaining / 2)`, so the budget left after it is at least
+ * `remaining - remaining / 2`. Charged work therefore telescopes inside the
+ * original budget no matter how many tiers run, which is what bounds total wall
+ * clock without counting engines anywhere.
+ *
+ * Returns 0 for a non-finite or non-positive input, which the callers read as
+ * "no render is affordable" rather than "cap is infinite".
+ */
+export function resolveEngineCapMs(remainingMs: number): number {
+  if (!Number.isFinite(remainingMs) || remainingMs <= 0) return 0;
+  return Math.max(0, Math.min(Math.floor(remainingMs / 2), MAX_ENGINE_CAP_MS));
+}
+
+/**
+ * True when the consensus pool has enough to stop early.
+ *
+ * Exported and pure so the two exit rules are provable without a browser.
+ * Exhaustion is not an input: the caller's loop ends naturally when the engine
+ * list runs out, so this function answers only "is more rendering pointless?".
+ */
+export function shouldExitPool(
+  uniqueUrls: ReadonlySet<string>,
+  maxResults: number,
+  agreementCounts: ReadonlyMap<string, number>
+): boolean {
+  // Enough distinct results to satisfy the caller.
+  if (uniqueUrls.size >= Math.max(1, maxResults)) return true;
+  // Cross-engine agreement: the consensus signal, satisfied early.
+  for (const count of agreementCounts.values()) {
+    if (count >= EARLY_EXIT_MIN_AGREEMENT) return true;
+  }
+  return false;
+}
+
+/**
+ * True when the cold path should spend its remaining budget on the cheap
+ * browser-free fallback instead of returning an empty success.
+ *
+ * `anyCapped` is the guard that keeps the documented "genuine empty is terminal
+ * success []" contract intact: only an engine that ran out of cap time can
+ * trigger this, so a real no-results answer still returns [] unchanged.
+ */
+export function shouldUseCheapFallback(
+  anyCapped: boolean,
+  mergedCount: number,
+  budgetAborted: boolean
+): boolean {
+  return anyCapped && mergedCount === 0 && !budgetAborted;
+}
+
+/**
+ * Wraps the browser boot in an in-flight-only single-flight.
+ *
+ * Cold start is ~31 s and `ensureStarted()` takes no signal, so capped renders
+ * arriving together on a cold browser would otherwise each request a boot. This
+ * memo collapses concurrent boots into one and clears as soon as it settles, so
+ * a later call after a crash still respawns the browser: it dedups work in
+ * flight, it never caches the started state.
+ *
+ * `start` is injectable so the contract is provable without a browser.
+ */
+let browserStartInFlight: Promise<void> | null = null;
+
+export function ensureBrowserStartedOnce(
+  start: () => Promise<void> = () => browshManager.ensureStarted()
+): Promise<void> {
+  if (!browserStartInFlight) {
+    browserStartInFlight = start().finally(() => {
+      browserStartInFlight = null;
+    });
+  }
+  return browserStartInFlight;
+}
+
+/**
+ * Merges the caller's queue-wait hooks with a cap budget's pause/resume.
+ *
+ * The cap must not tick while the render waits for the single browser slot.
+ * Charging that wait to the cap would abort a render that was legitimately
+ * queued, which is the starvation defect this task exists to remove. Both the
+ * outer hooks and the cap pause are applied, so neither contract is lost.
+ */
+export function composeCapHooks(
+  outer?: QueueWaitHooks,
+  cap?: DeadlineBudget | null
+): QueueWaitHooks {
+  return {
+    onQueueWaitStart: () => {
+      outer?.onQueueWaitStart?.();
+      cap?.pause();
+    },
+    onQueueWaitEnd: () => {
+      cap?.resume();
+      outer?.onQueueWaitEnd?.();
+    },
+  };
 }
 
 // Simple in-memory query cache (intent-aware)
@@ -696,32 +832,137 @@ interface EngineRender {
   results: SearchResult[];
   /** True when the engine answered with a bot-block page instead of results. */
   blocked: boolean;
+  /**
+   * True when this render's cap expired before a usable DOM arrived.
+   *
+   * It is deliberately distinct from `blocked`: a cap expiry is OUR decision to
+   * stop waiting, never evidence that the engine walls us out, so it must not
+   * touch the blocked-engine breaker. `false` on both a clean render and an
+   * ordinary cancellation.
+   */
+  capped: boolean;
+}
+
+/** Injectable collaborators so the cap contract is testable without a browser. */
+export interface RenderEngineDeps {
+  /** Browser boot. Defaults to the in-flight single-flight memo. */
+  ensureStarted?: () => Promise<void>;
+  /** One rendered DOM fetch. Defaults to the shared browser manager. */
+  fetchDom?: (url: string, signal?: AbortSignal, hooks?: QueueWaitHooks) => Promise<string>;
+}
+
+const CAP_FIRED = Symbol("cap-fired");
+
+/**
+ * Races `work` against a cap budget, resolving when either settles first.
+ *
+ * A rejection that lands after the cap already fired is swallowed: the cap
+ * decided this render's outcome, so a late boot error is not the caller's
+ * concern and must not surface as an unhandled rejection.
+ */
+function raceWithCap<T>(work: Promise<T>, cap: DeadlineBudget | null): Promise<T | typeof CAP_FIRED> {
+  if (!cap) return work;
+  return new Promise<T | typeof CAP_FIRED>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void): void => {
+      if (settled) return;
+      settled = true;
+      cap.signal.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const onAbort = (): void => finish(() => resolve(CAP_FIRED));
+    cap.signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => finish(() => resolve(value)),
+      (e: unknown) => {
+        if (cap.signal.aborted) {
+          finish(() => resolve(CAP_FIRED));
+          return;
+        }
+        finish(() => reject(e));
+      }
+    );
+  });
 }
 
 /**
- * Renders one search engine page and parses its organic results. Bounded by
- * the shared browser mutex; cancellable via `signal` so a sibling engine fetch
- * can be aborted once the budget expires. An aborted sibling resolves to an
- * empty (not blocked) render — never an error; real failures rethrow.
+ * Renders one search engine page and parses its organic results.
  *
- * A bot-block page is recorded in the blocked-engine breaker, so the next
- * search skips that engine instead of paying another serialized render for it.
+ * Two bounds now apply to one engine. The caller's `signal` still cancels the
+ * whole search. On top of it, `capMs` gives THIS engine its own deadline, which
+ * covers both the browser boot and the render: the boot is raced rather than
+ * aborted (ensureStarted takes no signal by contract), so past the cap this
+ * render stops waiting while the boot keeps going for the next engine. That is
+ * what stops one cold or walled engine from billing the whole search.
+ *
+ * The cap pauses while the render waits for the single browser slot, because
+ * that wait is another caller's work. It never marks an engine blocked: cap
+ * expiry is our own time bound, not evidence the engine walls us out. Only a
+ * genuine block page reaches `markEngineBlocked`, which keeps the breaker safe.
  */
-async function renderEngine(
+export async function renderEngine(
   engine: { id: string; url: string; parse: (html: string) => SearchResult[] },
   signal?: AbortSignal,
-  hooks?: QueueWaitHooks
+  hooks?: QueueWaitHooks,
+  capMs?: number,
+  deps: RenderEngineDeps = {}
 ): Promise<EngineRender> {
   await assertSafeUrl(engine.url);
+
+  const ensureStarted = deps.ensureStarted ?? (() => ensureBrowserStartedOnce());
+  const fetchDom =
+    deps.fetchDom ??
+    ((url: string, s?: AbortSignal, h?: QueueWaitHooks) => browshManager.fetchDom(url, s, h));
+
+  const hasCap = capMs !== undefined && Number.isFinite(capMs) && capMs > 0;
+  const local = new AbortController();
+  const onParentAbort = (): void => local.abort();
+  if (signal?.aborted) {
+    local.abort();
+  } else {
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+  }
+
+  let capped = false;
+  // The cap reuses the same queue allowance the outer search budget uses, so
+  // its never-paused backstop stays a termination guarantee for a lost resume
+  // and can never fire first during a normal, paused queue wait.
+  const cap = hasCap
+    ? new DeadlineBudget(capMs, {
+        queueAllowanceMs: BROWSH_QUEUE_TIMEOUT_MS,
+        onExpire: () => {
+          capped = true;
+          local.abort();
+        },
+      })
+    : null;
+  const effectiveHooks = cap ? composeCapHooks(hooks, cap) : hooks;
+
   try {
-    await browshManager.ensureStarted();
-    const dom = await browshManager.fetchDom(engine.url, signal, hooks);
+    const boot = await raceWithCap(ensureStarted(), cap);
+    // Cap fired during boot: report it as capped instead of paying the render.
+    if (capped || boot === CAP_FIRED) {
+      console.error(`[searchWeb] ${engine.id} capped during browser startup (cap ${capMs}ms)`);
+      return { results: [], blocked: false, capped: true };
+    }
+    const domResult = await raceWithCap(fetchDom(engine.url, local.signal, effectiveHooks), cap);
+    if (capped || domResult === CAP_FIRED) {
+      console.error(`[searchWeb] ${engine.id} capped after ${capMs}ms`);
+      return { results: [], blocked: false, capped: true };
+    }
+    const dom = domResult;
     if (isBlockedPage(dom)) {
       markEngineBlocked(engine.id);
-      return { results: [], blocked: true };
+      return { results: [], blocked: true, capped: false };
     }
-    return { results: engine.parse(dom), blocked: false };
+    return { results: engine.parse(dom), blocked: false, capped: false };
   } catch (e) {
+    // A cap expiry surfaces as a cancellation here; report the cap, not a
+    // generic empty, so the caller knows why nothing came back.
+    if (capped) {
+      console.error(`[searchWeb] ${engine.id} capped after ${capMs}ms`);
+      return { results: [], blocked: false, capped: true };
+    }
     // An aborted render is not an error — the budget fired, or a sibling
     // engine already won. The signal check also covers a render cancelled
     // while it was queued behind the browser mutex: that path throws a
@@ -729,12 +970,128 @@ async function renderEngine(
     if (
       axios.isCancel(e) ||
       (axios.isAxiosError(e) && e.code === "ERR_CANCELED") ||
-      signal?.aborted
+      local.signal.aborted
     ) {
-      return { results: [], blocked: false };
+      return { results: [], blocked: false, capped: false };
     }
     throw e;
+  } finally {
+    signal?.removeEventListener("abort", onParentAbort);
+    cap?.dispose();
   }
+}
+
+/** One engine candidate in the tier-3 consensus pool. */
+export interface EngineSpec {
+  id: string;
+  url: string;
+  parse: (html: string) => SearchResult[];
+}
+
+/** Budget and cancellation inputs for one pool run. */
+export interface EnginePoolOptions {
+  /** The whole search's abort signal. Checked before every render. */
+  signal?: AbortSignal;
+  /** Queue-wait hooks merged with each engine's cap by `composeCapHooks`. */
+  hooks?: QueueWaitHooks;
+  /** Remaining search budget in milliseconds, read fresh before each engine. */
+  budgetClock: () => number;
+  /** Target result count; reaching it is one of the two early-exit rules. */
+  maxResults: number;
+}
+
+/** What one pool run produced. */
+export interface EnginePoolOutcome {
+  /** One entry per engine that returned organic results, in render order. */
+  sets: SearchResult[][];
+  /** True when at least one engine's cap expired. Drives the cold fallback. */
+  anyCapped: boolean;
+}
+
+/** Signature of the renderer the pool drives; `renderEngine` satisfies it. */
+export type EngineRenderer = (
+  engine: EngineSpec,
+  signal?: AbortSignal,
+  hooks?: QueueWaitHooks,
+  capMs?: number
+) => Promise<EngineRender>;
+
+/**
+ * Renders the consensus pool SEQUENTIALLY with a per-engine cap and an early exit.
+ *
+ * Sequential order is a recorded decision (2.9.3) and is preserved: every render
+ * serializes on one browser slot, so a fan-out only stacks queue waiters.
+ *
+ * Three bounds keep one search bounded end to end:
+ * 1. Each engine gets `resolveEngineCapMs(remaining)`, so a hung engine costs at
+ *    most half the remaining budget and the rest stays available.
+ * 2. The loop stops before the next engine when the cap falls below
+ *    `MIN_USEFUL_RENDER_MS`: below that a render cannot finish, and the caller's
+ *    cheap fallback is the better use of what is left.
+ * 3. It exits early once `maxResults` unique URLs exist or two engines agree.
+ *
+ * Agreement counts ENGINES, not results: a URL repeated inside one engine's own
+ * page must not fake consensus, so each engine's URLs are deduped before the
+ * count is incremented.
+ */
+export async function runEnginePool(
+  engines: readonly EngineSpec[],
+  render: EngineRenderer,
+  opts: EnginePoolOptions
+): Promise<EnginePoolOutcome> {
+  const sets: SearchResult[][] = [];
+  const uniqueUrls = new Set<string>();
+  const agreementCounts = new Map<string, number>();
+  let anyCapped = false;
+
+  for (const engine of engines) {
+    // A fired global budget ends the pool immediately; the caller decides
+    // between deadline.hit and the cheap fallback.
+    if (opts.signal?.aborted) break;
+
+    const capMs = resolveEngineCapMs(opts.budgetClock());
+    if (capMs < MIN_USEFUL_RENDER_MS) {
+      console.error(
+        `[searchWeb] pool stops before ${engine.id}: cap ${capMs}ms < ${MIN_USEFUL_RENDER_MS}ms floor`
+      );
+      break;
+    }
+
+    let outcome: EngineRender;
+    try {
+      outcome = await render(engine, opts.signal, opts.hooks, capMs);
+    } catch (e) {
+      if (!axios.isCancel(e) && !(axios.isAxiosError(e) && e.code === "ERR_CANCELED")) {
+        console.error(
+          `[searchWeb] ${engine.id} attempt failed: ${e instanceof Error ? e.message : String(e)}`
+        );
+      }
+      continue;
+    }
+
+    if (outcome.capped) anyCapped = true;
+
+    if (outcome.results.length > 0) {
+      sets.push(outcome.results);
+      const seenThisEngine = new Set<string>();
+      for (const r of outcome.results) {
+        const key = r.url.replace(/\/$/, "");
+        uniqueUrls.add(key);
+        if (seenThisEngine.has(key)) continue;
+        seenThisEngine.add(key);
+        agreementCounts.set(key, (agreementCounts.get(key) ?? 0) + 1);
+      }
+    }
+
+    if (shouldExitPool(uniqueUrls, opts.maxResults, agreementCounts)) {
+      console.error(
+        `[searchWeb] pool early exit after ${engine.id}: ${uniqueUrls.size} unique of ${opts.maxResults} requested`
+      );
+      break;
+    }
+  }
+
+  return { sets, anyCapped };
 }
 
 // ---------------------------------------------------------------------------
@@ -829,9 +1186,11 @@ async function searchSingleQuery(
   deadlineMs: number,
   externalSignal?: AbortSignal,
   hooks?: QueueWaitHooks,
-  retried = false
+  retried = false,
+  budgetClock?: () => number
 ): Promise<SearchResult[]> {
   const startedAt = Date.now();
+  const clock = budgetClock ?? (() => Math.max(0, deadlineMs - (Date.now() - startedAt)));
   const cacheKey = cacheKeyForQuery(query, intent);
   const cached = queryCache.get(cacheKey);
   const ttl = intentCacheTtl(intent, query);
@@ -868,13 +1227,46 @@ async function searchSingleQuery(
   const breakerArmed = isBreakerArmed();
 
   try {
-    // 1. Kick off direct-HTTP calls in parallel (no Browsh mutex contention)
-    const [instantAnswer, verticalResults] = await Promise.all([
-      fetchInstantAnswer(query),
-      Promise.all(verticalPromises).then((arr) => arr.flat()).catch(() => [] as SearchResult[]),
-    ]);
-
     const engineResults: SearchResult[][] = [];
+
+    // D8: below one useful render there is no budget for the render chain, so
+    // the bounded cheap HTTP probe is the only honest option left. This sits
+    // AFTER the cache lookup above on purpose: a cached query with a tiny budget
+    // still answers from cache instead of paying a probe.
+    const entryCapMs = resolveEngineCapMs(clock());
+    if (entryCapMs < MIN_USEFUL_RENDER_MS) {
+      const remaining = Math.max(0, clock());
+      const sliceMs = Math.max(
+        CHEAP_FALLBACK_MIN_MS,
+        Math.min(Math.floor(remaining), CHEAP_FALLBACK_MAX_MS)
+      );
+      console.error(
+        `[searchWeb] below one render (cap ${entryCapMs}ms < ${MIN_USEFUL_RENDER_MS}ms, remaining ${remaining}ms) — cheap fallback only, ${sliceMs}ms`
+      );
+      const cheap = await fetchCheapFallback(query, maxResults, sliceMs);
+      if (cheap.length > 0) {
+        queryCache.set(cacheKey, { at: Date.now(), results: cheap });
+        if (queryCache.size > 100) {
+          const firstKey = queryCache.keys().next().value;
+          if (firstKey) queryCache.delete(firstKey);
+        }
+      }
+      return cheap;
+    }
+
+    // 1. Start the direct-HTTP work, but do NOT block the tiers on it.
+    //    D6: the Instant Answer probe carries its own 5 s axios timeout and used
+    //    to be awaited before any engine, so every cold search paid 5 s of dead
+    //    time before the first render. It is awaited after the tiers instead.
+    //    The catch is attached here so an early return cannot leave an
+    //    unhandled rejection.
+    const instantAnswerPromise = fetchInstantAnswer(query).catch(() => null);
+    const verticalPromise = Promise.all(verticalPromises)
+      .then((arr) => arr.flat())
+      .catch(() => [] as SearchResult[]);
+
+    let anyCapped = false;
+    const nextCapMs = (): number => resolveEngineCapMs(clock());
 
     // 2. Tier 1: Google (Primary attempt)
     // If Google succeeds and returns clean results, short-circuit immediately.
@@ -888,7 +1280,8 @@ async function searchSingleQuery(
       if (isEngineSkipped("google", breakerArmed)) {
         console.error("[searchWeb] skipping tier-1 google: remembered as blocked");
       } else {
-        const googleRender = await renderEngine(googleEngine, controller.signal, hooks);
+        const googleRender = await renderEngine(googleEngine, controller.signal, hooks, nextCapMs());
+        if (googleRender.capped) anyCapped = true;
         if (googleRender.results.length > 0) {
           engineResults.push(googleRender.results);
         }
@@ -911,7 +1304,8 @@ async function searchSingleQuery(
         if (isEngineSkipped("startpage", breakerArmed)) {
           console.error("[searchWeb] skipping tier-2 startpage: remembered as blocked");
         } else {
-          const startpageRender = await renderEngine(startpageEngine, controller.signal, hooks);
+          const startpageRender = await renderEngine(startpageEngine, controller.signal, hooks, nextCapMs());
+          if (startpageRender.capped) anyCapped = true;
           if (startpageRender.results.length > 0) {
             engineResults.push(startpageRender.results);
           }
@@ -924,9 +1318,11 @@ async function searchSingleQuery(
     }
 
     // 4. Tier 3: 4-Engine Consensus pool fallback (Brave, Mojeek, Bing, DDG)
-    // Only triggered if both Google and Startpage failed or were blocked.
+    // Only triggered if both Google and Startpage failed or were blocked. The
+    // pool runs SEQUENTIALLY with a per-engine cap and exits early on
+    // max_results or two-engine agreement.
     if (engineResults.length === 0 && !controller.signal.aborted) {
-      const fallbackEngines = [
+      const fallbackEngines: EngineSpec[] = [
         { id: "brave", url: braveSearchUrl(query, page), parse: (html: string) => parseBrave(html, "https://search.brave.com/") },
         { id: "mojeek", url: mojeekSearchUrl(query, page), parse: (html: string) => parseMojeek(html, "https://www.mojeek.com/") },
         { id: "bing", url: bingSearchUrl(query, page), parse: (html: string) => parseBing(html, "https://www.bing.com/") },
@@ -940,27 +1336,20 @@ async function searchSingleQuery(
       );
       const poolEngines = liveEngines.length > 0 ? liveEngines : fallbackEngines;
 
-      // Run the pool SEQUENTIALLY. Every render serializes on the one browser
-      // slot, so a concurrent fan-out only stacks queue waiters behind that
-      // slot: it buys no throughput and it made a search hold several places
-      // in the queue at once. One engine at a time keeps the same consensus
-      // pool and the same merge/dedup semantics while peak queue depth for a
-      // single search stays at one.
-      for (const engine of poolEngines) {
-        if (controller.signal.aborted) break;
-        try {
-          const outcome = await renderEngine(engine, controller.signal, hooks);
-          if (outcome.results.length > 0) engineResults.push(outcome.results);
-        } catch (e) {
-          if (!axios.isCancel(e) && !(axios.isAxiosError(e) && e.code === "ERR_CANCELED")) {
-            console.error(
-              `[searchWeb] ${engine.id} attempt failed: ${e instanceof Error ? e.message : String(e)}`
-            );
-          }
-        }
-      }
+      const pool = await runEnginePool(poolEngines, renderEngine, {
+        signal: controller.signal,
+        hooks,
+        budgetClock: clock,
+        maxResults,
+      });
+      if (pool.anyCapped) anyCapped = true;
+      engineResults.push(...pool.sets);
     }
 
+    // The direct-HTTP work is joined here, after the tiers, so it overlapped
+    // with rendering instead of delaying it.
+    const instantAnswer = await instantAnswerPromise;
+    const verticalResults = await verticalPromise;
     if (verticalResults.length > 0) engineResults.push(verticalResults);
 
     if (engineResults.length === 0 && !instantAnswer) {
@@ -981,6 +1370,24 @@ async function searchSingleQuery(
       merged = guarded;
     }
 
+    // D7: every engine we tried ran out of cap time and produced nothing. The
+    // browser is not going to answer inside this budget, so spend what is left
+    // on the bounded cheap HTTP probe rather than returning an empty success.
+    // Gated on `anyCapped`, so a genuine empty result set still returns [].
+    if (shouldUseCheapFallback(anyCapped, merged.length, controller.signal.aborted)) {
+      const sliceMs = Math.max(
+        CHEAP_FALLBACK_MIN_MS,
+        Math.min(Math.floor(Math.max(0, clock())), CHEAP_FALLBACK_MAX_MS)
+      );
+      console.error(
+        `[searchWeb] an engine capped and the merge is empty — cheap fallback with ${sliceMs}ms`
+      );
+      const cheap = await fetchCheapFallback(query, maxResults, sliceMs);
+      if (cheap.length > 0) {
+        merged = mergeResults([merged, cheap]);
+      }
+    }
+
     // D3: the inner deadline abort converts slow engines into fulfilled [].
     // An empty merge under a fired global deadline is deadline.hit — throw
     // the typed error so the outer race runs the cheap fallback instead of
@@ -996,7 +1403,7 @@ async function searchSingleQuery(
     if (merged.length === 0 && !instantAnswer && !retried && (intent === "news" || intent === "entity")) {
       const simple = simplifyQuery(query);
       if (simple && simple.toLowerCase() !== query.toLowerCase().replace(/\s+/g, " ").trim()) {
-        return searchSingleQuery(simple, maxResults, page, enrich, "web", deadlineMs, externalSignal, hooks, true);
+        return searchSingleQuery(simple, maxResults, page, enrich, "web", deadlineMs, externalSignal, hooks, true, clock);
       }
     }
 
@@ -1124,7 +1531,9 @@ export async function searchWeb(
         resolvedIntent,
         budgetMs,
         budget.signal,
-        queueHooks
+        queueHooks,
+        false,
+        () => budget.remainingMs()
       );
     }
 
@@ -1151,7 +1560,7 @@ export async function searchWeb(
       }
       try {
         perQueryResults.push(
-          await searchSingleQuery(q, max, currentPage, false, resolvedIntent, budgetMs, budget.signal, queueHooks)
+          await searchSingleQuery(q, max, currentPage, false, resolvedIntent, budgetMs, budget.signal, queueHooks, false, () => budget.remainingMs())
         );
       } catch (e: unknown) {
         if (isDeadlineHitError(e)) throw e;

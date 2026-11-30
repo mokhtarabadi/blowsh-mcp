@@ -5,7 +5,7 @@ One file per tool. Each handler validates with zod, calls `assertSafeUrl` first,
 | File | Tool | Notes |
 | --- | --- | --- |
 | `fetchWeb.ts` | `fetch_web` | plain/html/markdown/pdf + selector, focus, toc/section, must_contain, archive, stitch, tier, links/media, since_last, offset |
-| `searchWeb.ts` | `search_web` | Google-first tiered fallback → Startpage → 4-engine consensus + verticals; `SEARCH_DEADLINE_MS` default budget (explicit `deadline_ms` wins), `ENRICH_BUDGET_MS` bounds enrich, per-engine block breaker skips dead tiers, variants run sequentially, enrichment sheds under queue load |
+| `searchWeb.ts` | `search_web` | Google-first tiered fallback → Startpage → 4-engine consensus + verticals; per-engine cap `min(floor(remaining/2),8000)`ms covers startup+render (paused during queue wait), pool exits early on `max_results` unique or two-engine agreement, below `MIN_USEFUL_RENDER_MS` or capped-empty with live budget goes to bounded cheap fallback; `SEARCH_DEADLINE_MS` default budget (explicit `deadline_ms` wins), `ENRICH_BUDGET_MS` bounds enrich, per-engine block breaker skips dead tiers, variants run sequentially, enrichment sheds under queue load |
 | `crawlWeb.ts` | `crawl_web` | Sitemap-aware crawl, Governor pacing, resume tokens, fingerprints |
 | `extractLinks.ts` | `extract_links` | Hyperlinks from rendered DOM |
 | `extractPdf.ts` | (pdf path) | SSRF-guarded download → pdftotext, size-capped |

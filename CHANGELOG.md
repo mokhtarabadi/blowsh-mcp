@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- `search_web` cold searches now cap each engine render at
+  `min(floor(remaining/2), 8000)` ms across startup and render, pause the cap
+  during queue wait, and exit the consensus pool early once `max_results`
+  unique URLs or two-engine agreement is reached. When at least one attempted engine hit its cap and the merge is empty while budget remains, a bounded browser-free cheap fallback runs instead of returning an empty success. A purely genuine no-result search still returns `[]`. Sequential pool serialization, breaker safety, DeadlineBudget
+  pause/backstop, and `deadline.hit` precedence are preserved. Deterministic
+  regression coverage in `tests/search-engine-cap-tests.ts`; existing timeout
+  suites remain green.
 - `fetch_web` now detects bot-wall/challenge pages served with HTTP 200 on the
   pre-conversion DOM and reports the verdict on every output type. `markdown`
   and `plain` payloads previously returned the wall as a clean success.
