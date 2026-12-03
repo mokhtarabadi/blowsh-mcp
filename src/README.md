@@ -30,3 +30,9 @@ Proxy configuration is additive and runs after the SSRF guard. `proxyConfig.ts` 
 Group SIGTERM sweep of orphaned Firefox for the Browsh profile on teardown, spawn, and unexpected exit. Allowlist under /data or os.tmpdir at depth 3+. pkill TERM, wait 2 s, then KILL. pgrep gate before lock delete. Safe degrade on missing pkill/pgrep. Same sweep before spawn and on child exit.
 
 Sibling docs: this file plus `DECISIONS.md` (dated ADRs for the server-side modules). Tool-level records live in `tools/README.md` and `tools/DECISIONS.md`. Every `.ts` file in this tree carries a one-line `// Sibling Docs:` pointer at the top.
+
+### Per-render wall-clock cap (Task 277)
+
+Timer uses `wallStart` and `.unref()` so it does not hold the event loop; elapsedMs is logged on expiry.
+
+`BROWSH_RENDER_WALL_CLOCK_MS` (default 120000, range 30000..600000) wraps each render in `fetchRawInner` with an AbortController. A hung page that never returns within the axios timeout is aborted and the mutex released, so the queue cannot be starved. Pure helpers `isValidPidForGroupKill` and `shouldEscalateToSigkill` make teardown null-safe and idempotent.

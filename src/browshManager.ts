@@ -89,6 +89,19 @@ export const DEFAULT_STARTUP_TIMEOUT_MS = 120_000;
  * genuinely absent endpoint still fails quickly inside the startup budget.
  */
 export const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 5_000;
+/**
+ * Per-render wall-clock cap (ms). A single render must never hold the browser
+ * slot beyond this value — a hung page (tinderpressroom, vladmihalcea) that
+ * never returns within the axios timeout still releases the mutex so the queue
+ * cannot be starved. Overridable via BROWSH_RENDER_WALL_CLOCK_MS.
+ */
+export const DEFAULT_RENDER_WALL_CLOCK_MS = 120_000;
+/**
+ * Resolve the per-render wall-clock cap. Clamp to [30000, 600000].
+ */
+export function resolveRenderWallClockMs(env: NodeJS.ProcessEnv = process.env): number {
+  return clampIntEnv(env.BROWSH_RENDER_WALL_CLOCK_MS, 30_000, 600_000, DEFAULT_RENDER_WALL_CLOCK_MS, "BROWSH_RENDER_WALL_CLOCK_MS");
+}
 
 /**
  * Shared message for the startup health-probe timeout. The quarantine guard
@@ -374,6 +387,22 @@ export class RenderQueue {
  * [browshManager] console.error logs mark acquire/release/recycle/idle events
  * for runtime diagnosis.
  */
+/**
+ * True when a pid is safe to use as a process-group kill target.
+ * Pids <= 1 are never valid (PID 1 is init; 0/-1 target the whole process group of the caller).
+ */
+export function isValidPidForGroupKill(pid: unknown): boolean {
+  return typeof pid === "number" && Number.isInteger(pid) && (pid as number) > 1;
+}
+
+/**
+ * True when a process that has not yet exited should be escalated to SIGKILL.
+ * Used by the teardown path to decide whether the 2s escalation timer fires.
+ */
+export function shouldEscalateToSigkill(exitCode: number | null, signalCode: NodeJS.Signals | null): boolean {
+  return exitCode === null && signalCode === null;
+}
+
 class BrowshManager {
   private warmup: Promise<void> | null = null;
   private process: ChildProcess | null = null;
@@ -383,6 +412,7 @@ class BrowshManager {
   private readonly queueTimeoutMs: number;
   private readonly startupTimeoutMs: number;
   private readonly healthProbeTimeoutMs: number;
+private readonly renderWallClockMs: number;
   private readonly recycleThreshold: number;
   private readonly idleTimeoutMs: number;
   private readonly profileDir: string;
@@ -436,6 +466,7 @@ class BrowshManager {
     // still bounds the loop; this only stops a slow-but-healthy control page
     // from being mistaken for a dead browser.
     this.healthProbeTimeoutMs = budgets.probe;
+this.renderWallClockMs = resolveRenderWallClockMs();
     this.recycleThreshold = Number(process.env.BROWSH_RECYCLE_REQUESTS) || 100;
     this.idleTimeoutMs = Number(process.env.BROWSH_IDLE_TIMEOUT_MS) || 600_000;
     // Persistent Firefox profile: Browsh 1.8.0 offers no profile-dir flag, so
@@ -596,6 +627,7 @@ class BrowshManager {
     let childSettled = false;
     const onUnexpectedExit = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (childSettled) return;
+      if (!proc) return;
       childSettled = true;
       if (this.process !== proc) return;
       this.process = null;
@@ -603,16 +635,26 @@ class BrowshManager {
       this.lastCycleAt = Date.now();
       // Browsh died but may have left Firefox behind; sweep it so the next
       // spawn does not fight a stale profile lock.
-      this.cleanupOrphanedFirefox();
+      try {
+        this.cleanupOrphanedFirefox();
+      } catch {
+        /* ignore */
+      }
       this.totalCrashes++;
-      const opened = this.crashCircuit.record(Date.now());
-      // Only a true in-window storm arms quarantine. A lifetime totalCrashes
-      // check would move the profile after three crashes spaced over weeks,
-      // and would ignore the configured threshold.
-      if (opened) this.stormPending = true;
-      console.error(
-        `[browshManager] unexpected child exit (code=${code}, signal=${signal}), total=${this.totalCrashes}, burst=${this.crashCircuit.crashCount}${opened ? " — circuit OPEN" : ""}`
-      );
+      try {
+        const opened = this.crashCircuit.record(Date.now());
+        // Only a true in-window storm arms quarantine. A lifetime totalCrashes
+        // check would move the profile after three crashes spaced over weeks,
+        // and would ignore the configured threshold.
+        if (opened) this.stormPending = true;
+        console.error(
+          `[browshManager] unexpected child exit (code=${code}, signal=${signal}), total=${this.totalCrashes}, burst=${this.crashCircuit.crashCount}${opened ? " — circuit OPEN" : ""}`
+        );
+      } catch {
+        console.error(
+          `[browshManager] unexpected child exit (code=${code}, signal=${signal}), total=${this.totalCrashes}`
+        );
+      }
     };
     proc.once("exit", onUnexpectedExit);
     proc.once("error", (err: Error) => {
@@ -726,15 +768,43 @@ class BrowshManager {
       throw new FetchError("Browsh not running", { url });
     }
     const browshUrl = `http://127.0.0.1:4333/${url}`;
+    const wallCtl = new AbortController();
+    let wallTimer: ReturnType<typeof setTimeout> | null = null;
+    let wallFired = false;
+    const onParentAbort = (): void => wallCtl.abort();
+    if (signal?.aborted) {
+      wallCtl.abort();
+    } else {
+      signal?.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const wallStart = Date.now();
+    wallTimer = setTimeout(() => {
+      wallFired = true;
+      console.error(
+        `[browshManager] render wall-clock exceeded url=${url} capMs=${this.renderWallClockMs} elapsedMs=${Date.now() - wallStart}`
+      );
+      wallCtl.abort();
+    }, this.renderWallClockMs);
+    if (wallTimer && typeof wallTimer.unref === "function") wallTimer.unref();
     try {
       const res = await axios.get(browshUrl, {
         headers: { "X-Browsh-Raw-Mode": mode },
         timeout: this.requestTimeoutMs,
-        signal,
+        signal: wallCtl.signal,
       });
       this.requestCount++;
+      if (wallTimer) clearTimeout(wallTimer);
+      signal?.removeEventListener("abort", onParentAbort);
       return res.data as string;
     } catch (error) {
+      if (wallTimer) clearTimeout(wallTimer);
+      signal?.removeEventListener("abort", onParentAbort);
+      if (wallFired) {
+        throw new FetchError(
+          `Render wall-clock exceeded after ${this.renderWallClockMs}ms for ${url}`,
+          { url }
+        );
+      }
       // Caller-initiated cancellation (engine race abort) passes through.
       if (axios.isCancel(error) || (axios.isAxiosError(error) && error.code === "ERR_CANCELED")) {
         throw error;
@@ -801,35 +871,55 @@ class BrowshManager {
   private clearProcess(): void {
     const proc = this.process;
     this.process = null;
-    if (proc && !proc.killed) {
+    if (!proc) {
+      try {
+        this.cleanupOrphanedFirefox();
+      } catch {
+        /* ignore sweep failures during teardown */
+      }
+      return;
+    }
+    const alreadyDead = proc.exitCode !== null || proc.signalCode !== null;
+    if (!alreadyDead && isValidPidForGroupKill(proc.pid)) {
+      const pid = proc.pid as number;
       this.lastCycleAt = Date.now();
       try {
-        // Negative PID = whole process group (requires detached: true on spawn).
-        process.kill(-proc.pid!, "SIGTERM");
+        process.kill(-pid, "SIGTERM");
       } catch {
         try {
-          proc.kill("SIGKILL");
+          proc.kill("SIGTERM");
         } catch {
           /* already gone */
         }
       }
-      // Belt-and-braces: if the group is still alive after 2s, force SIGKILL so
-      // the next restart never fights an orphaned Firefox/profile lock.
-      setTimeout(() => {
-        if (!proc.killed) {
+      // Belt-and-braces: if the group is still alive after 2s, force SIGKILL.
+      const timer = setTimeout(() => {
+        if (shouldEscalateToSigkill(proc.exitCode, proc.signalCode)) {
           try {
-            process.kill(-proc.pid!, "SIGKILL");
+            process.kill(-pid, "SIGKILL");
           } catch {
-            /* already gone */
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              /* already gone */
+            }
           }
         }
-      }, 2000).unref();
+      }, 2000);
+      timer.unref();
+    } else if (!alreadyDead) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
     }
-    // Firefox can survive the group kill (it may be in its own session), so
-    // sweep any orphaned firefox for this profile and drop stale lock files.
-    // Without this, the next ensureStarted() sees "A headless Firefox is
-    // already running" and every render fails.
-    this.cleanupOrphanedFirefox();
+    // Firefox can survive the group kill, so sweep orphans.
+    try {
+      this.cleanupOrphanedFirefox();
+    } catch {
+      /* ignore sweep failures during teardown */
+    }
   }
 
   /** True when profileDir is safe to target with pkill (allowlisted bases). Delegates to exported pure helper for testability. */

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `src/browshManager.ts`: per-render wall-clock cap (`BROWSH_RENDER_WALL_CLOCK_MS`, default 120000) wraps each render in `fetchRawInner` with an AbortController so a hung page releases the browser mutex; teardown hardened with null-safe idempotent `clearProcess` and SIGKILL escalation.
+
+### Fixed
+
+- `src/tools/searchWeb.ts`, `src/browshManager.ts`, `tests/mcp-resilience-tests.ts`: flaky skip now expires after `SEARCH_FLAKY_SKIP_TTL_MS` (default 600000) via `getFlakySkipTtlMs`; wall-clock timer uses `wallStart` and `.unref()` to avoid holding the event loop; teardown sweep wrapped in try/catch on both null and tail paths.
+- `src/tools/searchWeb.ts`: Mojeek per-engine cap overridden to 5000ms via `ENGINE_MAX_CAP_OVERRIDES`; blocked engines reprobe after half their TTL; flaky engines skipped after 3 consecutive failures.
+- `src/cache.ts`: added `TtlCache.delete(key)` for single-key removal.
+- `tests/mcp-resilience-tests.ts`: new regression tests for wall-clock clamp, pid safety, escalation, engine caps, reprobe, flaky skip.
+
 ## [2.10.0] - 2026-11-30
 
 ### Fixed

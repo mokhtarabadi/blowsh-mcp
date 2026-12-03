@@ -95,6 +95,7 @@ const ENGINE_IDS = ["google", "startpage", "brave", "mojeek", "bing", "ddg"] as 
 const blockedEngines = new TtlCache<string, true>(
   Number(process.env.SEARCH_BLOCKED_ENGINE_TTL_MS) || 600_000
 );
+const blockedAt = new Map<string, number>();
 
 /**
  * Resolves the wall-clock budget for one search. An explicit `deadline_ms`
@@ -112,12 +113,33 @@ export function resolveSearchDeadline(deadlineMs?: number): number {
  * known-blocked, so it can never turn a working search into an empty one.
  */
 export function isEngineSkipped(id: string, breakerArmed: boolean): boolean {
-  return breakerArmed && blockedEngines.get(id) === true;
+  if (!breakerArmed) return false;
+  if (blockedEngines.get(id) !== true) return false;
+  return !shouldReprobeEngine(id);
 }
 
 /** Records that an engine answered with a bot-block page. */
 export function markEngineBlocked(id: string): void {
   blockedEngines.set(id, true);
+  blockedAt.set(id, Date.now());
+}
+
+export function getBlockedEngineTtlMs(): number {
+  const n = Number(process.env.SEARCH_BLOCKED_ENGINE_TTL_MS);
+  return Number.isFinite(n) && n > 0 ? n : 600_000;
+}
+
+export function shouldReprobeEngine(id: string, now: number = Date.now()): boolean {
+  if (blockedEngines.get(id) !== true) return false;
+  const at = blockedAt.get(id);
+  if (at === undefined) return true;
+  const ttl = getBlockedEngineTtlMs();
+  return now - at >= Math.floor(ttl / 2);
+}
+
+export function unblockEngine(id: string): void {
+  blockedEngines.delete(id);
+  blockedAt.delete(id);
 }
 
 /**
@@ -132,6 +154,49 @@ export function isBreakerArmed(ids: readonly string[] = ENGINE_IDS): boolean {
 /** Clears the remembered blocked engines (test seam). */
 export function resetBlockedEngines(): void {
   blockedEngines.clear();
+  blockedAt.clear();
+}
+
+// Per-engine outcome tracking for flaky-skip.
+const engineStats = new Map<string, { success: number; failure: number; consecutiveFailures: number; lastFailureAt: number }>();
+
+export function recordEngineOutcome(id: string, success: boolean): void {
+  let s = engineStats.get(id);
+  if (!s) {
+    s = { success: 0, failure: 0, consecutiveFailures: 0, lastFailureAt: 0 };
+    engineStats.set(id, s);
+  }
+  if (success) {
+    s.success++;
+    s.consecutiveFailures = 0;
+  } else {
+    s.failure++;
+    s.consecutiveFailures++;
+    s.lastFailureAt = Date.now();
+  }
+}
+
+export function getFlakySkipTtlMs(): number {
+  const n = Number(process.env.SEARCH_FLAKY_SKIP_TTL_MS);
+  return Number.isFinite(n) && n > 0 ? n : 600_000;
+}
+
+export function isFlakySkipped(id: string, now: number = Date.now()): boolean {
+  const s = engineStats.get(id);
+  if (!s) return false;
+  if (s.consecutiveFailures < 3) return false;
+  // TTL expiry: a flaky skip only lasts SEARCH_FLAKY_SKIP_TTL_MS (default 10 min).
+  // After that, the engine gets another chance (consecutiveFailures reset).
+  const ttl = getFlakySkipTtlMs();
+  if (now - s.lastFailureAt >= ttl) {
+    s.consecutiveFailures = 0;
+    return false;
+  }
+  return true;
+}
+
+export function resetEngineStats(): void {
+  engineStats.clear();
 }
 
 /**
@@ -143,6 +208,22 @@ export function resetBlockedEngines(): void {
  * this value only ever bites on a genuinely slow or walled engine.
  */
 export const MAX_ENGINE_CAP_MS = 8_000;
+
+/**
+ * Per-engine cap overrides (ms). Mojeek consistently caps at 8000ms; lowering
+ * its cap to 5000ms reduces wasted wait time on a consistently slow engine.
+ */
+export const ENGINE_MAX_CAP_OVERRIDES: Record<string, number> = {
+  mojeek: 5_000,
+};
+
+export function resolveEngineCapMsForEngine(remainingMs: number, engineId?: string): number {
+  const base = resolveEngineCapMs(remainingMs);
+  if (!engineId) return base;
+  const override = ENGINE_MAX_CAP_OVERRIDES[engineId];
+  if (override === undefined) return base;
+  return Math.min(base, override);
+}
 
 /**
  * Below this remaining-budget value no render is worth starting.
@@ -955,7 +1036,11 @@ export async function renderEngine(
       markEngineBlocked(engine.id);
       return { results: [], blocked: true, capped: false };
     }
-    return { results: engine.parse(dom), blocked: false, capped: false };
+    const parsed = engine.parse(dom);
+    if (parsed.length > 0) {
+      unblockEngine(engine.id);
+    }
+    return { results: parsed, blocked: false, capped: false };
   } catch (e) {
     // A cap expiry surfaces as a cancellation here; report the cap, not a
     // generic empty, so the caller knows why nothing came back.
@@ -1049,7 +1134,12 @@ export async function runEnginePool(
     // between deadline.hit and the cheap fallback.
     if (opts.signal?.aborted) break;
 
-    const capMs = resolveEngineCapMs(opts.budgetClock());
+    if (isFlakySkipped(engine.id)) {
+      console.error(`[searchWeb] skipping flaky ${engine.id}`);
+      continue;
+    }
+
+    const capMs = resolveEngineCapMsForEngine(opts.budgetClock(), engine.id);
     if (capMs < MIN_USEFUL_RENDER_MS) {
       console.error(
         `[searchWeb] pool stops before ${engine.id}: cap ${capMs}ms < ${MIN_USEFUL_RENDER_MS}ms floor`
@@ -1070,6 +1160,7 @@ export async function runEnginePool(
     }
 
     if (outcome.capped) anyCapped = true;
+    recordEngineOutcome(engine.id, outcome.results.length > 0);
 
     if (outcome.results.length > 0) {
       sets.push(outcome.results);
@@ -1277,6 +1368,23 @@ async function searchSingleQuery(
     };
 
     try {
+      // Half-TTL reprobe: if Google is remembered as blocked but the block has
+      // aged past half its TTL, attempt one lightweight probe before skipping.
+      if (isEngineSkipped("google", breakerArmed) && shouldReprobeEngine("google")) {
+        try {
+          const probe = await axios.get("https://www.google.com/", {
+            timeout: 4000,
+            headers: { "User-Agent": USER_AGENT },
+            validateStatus: () => true,
+          });
+          if (probe.status < 400 && !isBlockedPage(String(probe.data ?? ""))) {
+            unblockEngine("google");
+            console.error("[searchWeb] reprobe google: clean, unblocked");
+          }
+        } catch {
+          // reprobe failed; keep blocked
+        }
+      }
       if (isEngineSkipped("google", breakerArmed)) {
         console.error("[searchWeb] skipping tier-1 google: remembered as blocked");
       } else {
@@ -1301,6 +1409,21 @@ async function searchSingleQuery(
         parse: (html: string) => parseStartpage(html, "https://www.startpage.com/"),
       };
       try {
+        if (isEngineSkipped("startpage", breakerArmed) && shouldReprobeEngine("startpage")) {
+          try {
+            const probe = await axios.get("https://www.startpage.com/", {
+              timeout: 4000,
+              headers: { "User-Agent": USER_AGENT },
+              validateStatus: () => true,
+            });
+            if (probe.status < 400 && !isBlockedPage(String(probe.data ?? ""))) {
+              unblockEngine("startpage");
+              console.error("[searchWeb] reprobe startpage: clean, unblocked");
+            }
+          } catch {
+            // reprobe failed; keep blocked
+          }
+        }
         if (isEngineSkipped("startpage", breakerArmed)) {
           console.error("[searchWeb] skipping tier-2 startpage: remembered as blocked");
         } else {

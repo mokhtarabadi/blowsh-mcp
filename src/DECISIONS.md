@@ -199,3 +199,8 @@ Sibling of `src/README.md`. Tool-level records live in `src/tools/DECISIONS.md`.
 - **Decision:** One pattern for both tag kinds, with `(?:<\/\1\s*>|$)` as the body terminator. An unclosed tag consumes the remainder in a single step and keeps its opening form, matching how the HTML parser treats it.
 - **Consequences:** The strip is linear on any input the 400k cap admits. Content after an unclosed `<script>` no longer contributes weak words, which is a precision gain and is pinned by the `unclosed script body is dropped from the scan` test.
 - **Rollback:** Restore the two per-tag lazy patterns; that test fails as the signal.
+
+**[2026-12-02] [D277-1] [EXECUTION-DETECTED]:** Per-render wall-clock cap via AbortController in `fetchRawInner`; teardown hardened with null-safe idempotent `clearProcess` and SIGKILL escalation.
+- **Rationale:** Hung renders (tinderpressroom 10.7h, vladmihalcea 1.4h) held the single browser mutex and starved the queue; Browsh Go interfacer panicked on idle-kill teardown (nil writer / nil process).
+- **Alternatives considered:** Raising axios timeout only (insufficient — a hung page never returns); removing idle kill (memory growth). 
+- **Impact:** No single render can hold the slot beyond the cap; teardown no longer produces SIGSEGV in logs.

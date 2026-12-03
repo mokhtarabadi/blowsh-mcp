@@ -44,6 +44,11 @@ export class TtlCache<K, V> {
   clear(): void {
     this.store.clear();
   }
+
+  /** Remove a single key if present. */
+  delete(key: K): void {
+    this.store.delete(key);
+  }
 }
 
 /** Global cache for rendered pages, keyed by fetch options. */

@@ -164,3 +164,12 @@ The invariant is asserted in `tests/search-timeout-hardening-tests.ts` (the `tim
 **Consequences.** Charged work telescopes inside the original budget (arithmetic bound, no engine counting). The `[]` terminal-success contract survives via `anyCapped` gating. A capped engine costs at most half the remaining budget and does not poison the breaker. Sequential pool serialization and merge/dedup semantics are preserved.
 
 **Rollback.** Raise `MAX_ENGINE_CAP_MS`/`MIN_USEFUL_RENDER_MS` or remove D7 branch in `shouldUseCheapFallback` to restore old behavior; `tests/search-engine-cap-tests.ts` and existing timeout suites signal regressions.
+
+**[2026-12-02] [D277-2] [EXECUTION-DETECTED]:** Mojeek per-engine cap override (5000ms), half-TTL reprobe for blocked engines, flaky-skip after 3 consecutive failures.
+- **Rationale:** Mojeek capped at 8000ms 209 times in live logs; Google remembered as blocked for full TTL degraded search quality.
+- **Alternatives considered:** Permanently blocking Google (loses a tier); raising Mojeek cap (more wasted time).
+- **Impact:** Reduced wasted slot time; blocked engines recover within half TTL; flaky engines skipped until recovery.
+
+**[2026-12-02] [D277-3] [EXECUTION-DETECTED]:** Flaky skip expires after SEARCH_FLAKY_SKIP_TTL_MS (default 600000).
+- **Rationale:** Permanent exclusion could drop a recovering engine forever.
+- **Impact:** Flaky engines retry after TTL; regression test `recovers after TTL` pins it.
