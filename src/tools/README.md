@@ -56,3 +56,5 @@ A search is a chain of renders, and every render goes through one serialized bro
 - **Mojeek cap lowered to 5000ms** via `ENGINE_MAX_CAP_OVERRIDES` so a consistently slow engine wastes less slot time. **Half-TTL reprobe** unblocks a remembered-blocked engine after half its TTL via a lightweight probe. **Flaky skip** skips an engine after 3 consecutive failures, reset on success.
 
 - **Flaky skip now expires.** `isFlakySkipped` accepts a `now` parameter and resets after `SEARCH_FLAKY_SKIP_TTL_MS` (default 600000) via `getFlakySkipTtlMs`, so a flaky engine gets another chance instead of being permanently excluded.
+
+- **Failure-type-aware flaky skip (2.10.2).** `recordEngineOutcome` now takes a reason: only `capped` renders count toward flaky; `blocked` uses the blocked breaker, `empty` and `throw` count nothing. Threshold 5, TTL 120s. Breaker guard keeps at least 2 pool engines runnable.

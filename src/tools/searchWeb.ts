@@ -169,22 +169,31 @@ export function resetBlockedEngines(): void {
 // Per-engine outcome tracking for flaky-skip.
 const engineStats = new Map<string, { success: number; failure: number; consecutiveFailures: number; lastFailureAt: number }>();
 
+export type EngineOutcomeReason = "capped" | "blocked" | "empty" | "throw" | "success";
+
 /**
- * Record one engine attempt for flaky detection. Success resets consecutive failures.
+ * Record one engine attempt for flaky detection.
+ *
+ * Only `capped` renders count toward flaky: a slow engine that ran out of its
+ * cap is the only case worth excluding. `blocked` goes to the blocked-engine
+ * breaker, `empty` is a genuine zero-result answer, and `throw` is a transport
+ * error — none of them imply the engine is flaky.
  */
-export function recordEngineOutcome(id: string, success: boolean): void {
+export function recordEngineOutcome(id: string, reason: EngineOutcomeReason): void {
   let s = engineStats.get(id);
   if (!s) {
     s = { success: 0, failure: 0, consecutiveFailures: 0, lastFailureAt: 0 };
     engineStats.set(id, s);
   }
-  if (success) {
-    s.success++;
-    s.consecutiveFailures = 0;
-  } else {
+  if (reason === "capped") {
     s.failure++;
     s.consecutiveFailures++;
     s.lastFailureAt = Date.now();
+  } else {
+    if (reason === "success" || reason === "empty") {
+      s.success++;
+    }
+    s.consecutiveFailures = 0;
   }
 }
 
@@ -193,16 +202,16 @@ export function recordEngineOutcome(id: string, success: boolean): void {
  */
 export function getFlakySkipTtlMs(): number {
   const n = Number(process.env.SEARCH_FLAKY_SKIP_TTL_MS);
-  return Number.isFinite(n) && n > 0 ? n : 600_000;
+  return Number.isFinite(n) && n > 0 ? n : 120_000;
 }
 
 /**
- * True when an engine failed 3 times in a row and TTL has not expired.
+ * True when an engine capped 5 times in a row and TTL has not expired.
  */
 export function isFlakySkipped(id: string, now: number = Date.now()): boolean {
   const s = engineStats.get(id);
   if (!s) return false;
-  if (s.consecutiveFailures < 3) return false;
+  if (s.consecutiveFailures < 5) return false;
   // TTL expiry: a flaky skip only lasts SEARCH_FLAKY_SKIP_TTL_MS (default 10 min).
   // After that, the engine gets another chance (consecutiveFailures reset).
   const ttl = getFlakySkipTtlMs();
@@ -1159,8 +1168,12 @@ export async function runEnginePool(
     if (opts.signal?.aborted) break;
 
     if (isFlakySkipped(engine.id)) {
-      console.error(`[searchWeb] skipping flaky ${engine.id}`);
-      continue;
+      // Breaker guard: never skip if fewer than 2 pool engines would remain runnable.
+      const nonSkipped = engines.filter((e) => !isFlakySkipped(e.id)).length;
+      if (nonSkipped > 2) {
+        console.error(`[searchWeb] skipping flaky ${engine.id}`);
+        continue;
+      }
     }
 
     const capMs = resolveEngineCapMsForEngine(opts.budgetClock(), engine.id);
@@ -1184,7 +1197,10 @@ export async function runEnginePool(
     }
 
     if (outcome.capped) anyCapped = true;
-    recordEngineOutcome(engine.id, outcome.results.length > 0);
+    recordEngineOutcome(
+      engine.id,
+      outcome.capped ? "capped" : outcome.blocked ? "blocked" : outcome.results.length > 0 ? "success" : "empty"
+    );
 
     if (outcome.results.length > 0) {
       sets.push(outcome.results);
@@ -1414,6 +1430,10 @@ async function searchSingleQuery(
       } else {
         const googleRender = await renderEngine(googleEngine, controller.signal, hooks, nextCapMs());
         if (googleRender.capped) anyCapped = true;
+        recordEngineOutcome(
+          "google",
+          googleRender.capped ? "capped" : googleRender.blocked ? "blocked" : googleRender.results.length > 0 ? "success" : "empty"
+        );
         if (googleRender.results.length > 0) {
           engineResults.push(googleRender.results);
         }
@@ -1453,6 +1473,10 @@ async function searchSingleQuery(
         } else {
           const startpageRender = await renderEngine(startpageEngine, controller.signal, hooks, nextCapMs());
           if (startpageRender.capped) anyCapped = true;
+          recordEngineOutcome(
+            "startpage",
+            startpageRender.capped ? "capped" : startpageRender.blocked ? "blocked" : startpageRender.results.length > 0 ? "success" : "empty"
+          );
           if (startpageRender.results.length > 0) {
             engineResults.push(startpageRender.results);
           }

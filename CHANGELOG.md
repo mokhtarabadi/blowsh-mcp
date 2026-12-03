@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
-## [2.10.1] - 2026-12-03
+## [2.10.2] - 2026-12-03
+
+### Fixed
+
+- `src/tools/searchWeb.ts`: flaky-skip is now failure-type-aware. `recordEngineOutcome` accepts a reason (`capped`/`blocked`/`empty`/`throw`/`success`); only `capped` renders count toward flaky. Threshold raised from 3 to 5, TTL lowered from 600s to 120s. Breaker guard ensures at least 2 pool engines remain runnable. Genuine empty and transport errors no longer exclude engines, restoring Brave + Mojeek participation.
 
 ### Changed
 

@@ -173,3 +173,7 @@ The invariant is asserted in `tests/search-timeout-hardening-tests.ts` (the `tim
 **[2026-12-02] [D277-3] [EXECUTION-DETECTED]:** Flaky skip expires after SEARCH_FLAKY_SKIP_TTL_MS (default 600000).
 - **Rationale:** Permanent exclusion could drop a recovering engine forever.
 - **Impact:** Flaky engines retry after TTL; regression test `recovers after TTL` pins it.
+
+**[2026-12-03] [D279-1] [EXECUTION-DETECTED]:** Flaky-skip made failure-type-aware (threshold 5, TTL 120s, breaker guard).
+- **Rationale:** Deployed logs showed Brave + Mojeek skipped as flaky after 3 transient failures, degrading search to Bing+DDG. Root cause: recordEngineOutcome counted every empty as failure.
+- **Impact:** Only capped renders count; genuine empty/throw no longer exclude engines.

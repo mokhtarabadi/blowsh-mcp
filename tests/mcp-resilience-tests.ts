@@ -103,12 +103,14 @@ async function main(): Promise<void> {
 
   // isFlakySkipped 3 failures + recovery
   resetEngineStats();
-  recordEngineOutcome("mojeek", false);
-  recordEngineOutcome("mojeek", false);
-  check("2 failures not flaky", isFlakySkipped("mojeek") === false);
-  recordEngineOutcome("mojeek", false);
-  check("3 failures flaky", isFlakySkipped("mojeek") === true);
-  recordEngineOutcome("mojeek", true);
+  recordEngineOutcome("mojeek", "capped");
+  recordEngineOutcome("mojeek", "capped");
+  check("2 caps not flaky", isFlakySkipped("mojeek") === false);
+  recordEngineOutcome("mojeek", "capped");
+  recordEngineOutcome("mojeek", "capped");
+  recordEngineOutcome("mojeek", "capped");
+  check("5 caps flaky", isFlakySkipped("mojeek") === true);
+  recordEngineOutcome("mojeek", "success");
   check("success resets flaky", isFlakySkipped("mojeek") === false);
 
   // unblockEngine
@@ -117,12 +119,28 @@ async function main(): Promise<void> {
   unblockEngine("bing");
   check("unblock removes blocked", blockedEngineGone("bing"));
 
+  // empty does not count toward flaky
+  resetEngineStats();
+  recordEngineOutcome("ddg", "empty");
+  recordEngineOutcome("ddg", "empty");
+  recordEngineOutcome("ddg", "empty");
+  check("empty does not make flaky", isFlakySkipped("ddg") === false);
+
+  // blocked does not count toward flaky
+  resetEngineStats();
+  recordEngineOutcome("google", "blocked");
+  recordEngineOutcome("google", "blocked");
+  recordEngineOutcome("google", "blocked");
+  check("blocked does not make flaky", isFlakySkipped("google") === false);
+
   // flaky TTL recovery
   resetEngineStats();
-  recordEngineOutcome("brave", false);
-  recordEngineOutcome("brave", false);
-  recordEngineOutcome("brave", false);
-  check("brave flaky after 3", isFlakySkipped("brave") === true);
+  recordEngineOutcome("brave", "capped");
+  recordEngineOutcome("brave", "capped");
+  recordEngineOutcome("brave", "capped");
+  recordEngineOutcome("brave", "capped");
+  recordEngineOutcome("brave", "capped");
+  check("brave flaky after 5", isFlakySkipped("brave") === true);
   const flakyTtl = getFlakySkipTtlMs();
   check("recovers after TTL", isFlakySkipped("brave", Date.now() + flakyTtl + 10) === false);
 
