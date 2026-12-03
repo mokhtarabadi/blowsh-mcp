@@ -31,7 +31,7 @@ Group SIGTERM sweep of orphaned Firefox for the Browsh profile on teardown, spaw
 
 Sibling docs: this file plus `DECISIONS.md` (dated ADRs for the server-side modules). Tool-level records live in `tools/README.md` and `tools/DECISIONS.md`. Every `.ts` file in this tree carries a one-line `// Sibling Docs:` pointer at the top.
 
-### Per-render wall-clock cap (Task 277)
+### Per-render wall-clock cap
 
 Timer uses `wallStart` and `.unref()` so it does not hold the event loop; elapsedMs is logged on expiry.
 

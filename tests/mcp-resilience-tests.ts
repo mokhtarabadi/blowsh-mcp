@@ -24,6 +24,7 @@ import {
   recordEngineOutcome,
   isFlakySkipped,
   resetEngineStats,
+  resolveEngineCapMs,
 } from "../src/tools/searchWeb.js";
 
 let failures = 0;
@@ -138,8 +139,5 @@ function blockedEngineGone(id: string): boolean {
   // isEngineSkipped with breaker armed returns false only if not blocked
   return isEngineSkipped(id, true) === false;
 }
-
-// Need resolveEngineCapMs import for comparison
-import { resolveEngineCapMs } from "../src/tools/searchWeb.js";
 
 await main();

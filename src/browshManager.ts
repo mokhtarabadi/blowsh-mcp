@@ -412,7 +412,7 @@ class BrowshManager {
   private readonly queueTimeoutMs: number;
   private readonly startupTimeoutMs: number;
   private readonly healthProbeTimeoutMs: number;
-private readonly renderWallClockMs: number;
+  private readonly renderWallClockMs: number;
   private readonly recycleThreshold: number;
   private readonly idleTimeoutMs: number;
   private readonly profileDir: string;
@@ -466,7 +466,7 @@ private readonly renderWallClockMs: number;
     // still bounds the loop; this only stops a slow-but-healthy control page
     // from being mistaken for a dead browser.
     this.healthProbeTimeoutMs = budgets.probe;
-this.renderWallClockMs = resolveRenderWallClockMs();
+    this.renderWallClockMs = resolveRenderWallClockMs();
     this.recycleThreshold = Number(process.env.BROWSH_RECYCLE_REQUESTS) || 100;
     this.idleTimeoutMs = Number(process.env.BROWSH_IDLE_TIMEOUT_MS) || 600_000;
     // Persistent Firefox profile: Browsh 1.8.0 offers no profile-dir flag, so

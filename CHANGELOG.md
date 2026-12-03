@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.10.1] - 2026-12-03
+
 ### Changed
 
 - `src/browshManager.ts`: per-render wall-clock cap (`BROWSH_RENDER_WALL_CLOCK_MS`, default 120000) wraps each render in `fetchRawInner` with an AbortController so a hung page releases the browser mutex; teardown hardened with null-safe idempotent `clearProcess` and SIGKILL escalation.

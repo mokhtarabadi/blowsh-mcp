@@ -124,11 +124,17 @@ export function markEngineBlocked(id: string): void {
   blockedAt.set(id, Date.now());
 }
 
+/**
+ * Resolve blocked-engine TTL from env or default 600000.
+ */
 export function getBlockedEngineTtlMs(): number {
   const n = Number(process.env.SEARCH_BLOCKED_ENGINE_TTL_MS);
   return Number.isFinite(n) && n > 0 ? n : 600_000;
 }
 
+/**
+ * True when a blocked engine aged past half TTL and deserves a lightweight reprobe.
+ */
 export function shouldReprobeEngine(id: string, now: number = Date.now()): boolean {
   if (blockedEngines.get(id) !== true) return false;
   const at = blockedAt.get(id);
@@ -137,6 +143,9 @@ export function shouldReprobeEngine(id: string, now: number = Date.now()): boole
   return now - at >= Math.floor(ttl / 2);
 }
 
+/**
+ * Forget a blocked engine and its timestamp.
+ */
 export function unblockEngine(id: string): void {
   blockedEngines.delete(id);
   blockedAt.delete(id);
@@ -160,6 +169,9 @@ export function resetBlockedEngines(): void {
 // Per-engine outcome tracking for flaky-skip.
 const engineStats = new Map<string, { success: number; failure: number; consecutiveFailures: number; lastFailureAt: number }>();
 
+/**
+ * Record one engine attempt for flaky detection. Success resets consecutive failures.
+ */
 export function recordEngineOutcome(id: string, success: boolean): void {
   let s = engineStats.get(id);
   if (!s) {
@@ -176,11 +188,17 @@ export function recordEngineOutcome(id: string, success: boolean): void {
   }
 }
 
+/**
+ * Resolve flaky-skip TTL from env or default 600000.
+ */
 export function getFlakySkipTtlMs(): number {
   const n = Number(process.env.SEARCH_FLAKY_SKIP_TTL_MS);
   return Number.isFinite(n) && n > 0 ? n : 600_000;
 }
 
+/**
+ * True when an engine failed 3 times in a row and TTL has not expired.
+ */
 export function isFlakySkipped(id: string, now: number = Date.now()): boolean {
   const s = engineStats.get(id);
   if (!s) return false;
@@ -195,6 +213,9 @@ export function isFlakySkipped(id: string, now: number = Date.now()): boolean {
   return true;
 }
 
+/**
+ * Clear per-engine stats. Test seam.
+ */
 export function resetEngineStats(): void {
   engineStats.clear();
 }
@@ -217,6 +238,9 @@ export const ENGINE_MAX_CAP_OVERRIDES: Record<string, number> = {
   mojeek: 5_000,
 };
 
+/**
+ * Resolve per-engine cap with Mojeek override. Falls back to base cap.
+ */
 export function resolveEngineCapMsForEngine(remainingMs: number, engineId?: string): number {
   const base = resolveEngineCapMs(remainingMs);
   if (!engineId) return base;

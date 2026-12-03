@@ -10,7 +10,7 @@
  * asserts it equals `package.json`. If that test ever fails, bump this file,
  * not the test.
  */
-export const VERSION = "2.10.0";
+export const VERSION = "2.10.1";
 
 /**
  * Outbound User-Agent for every direct-axios request (cheap search fallback,
