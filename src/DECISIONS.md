@@ -204,3 +204,10 @@ Sibling of `src/README.md`. Tool-level records live in `src/tools/DECISIONS.md`.
 - **Rationale:** Hung renders (tinderpressroom 10.7h, vladmihalcea 1.4h) held the single browser mutex and starved the queue; Browsh Go interfacer panicked on idle-kill teardown (nil writer / nil process).
 - **Alternatives considered:** Raising axios timeout only (insufficient — a hung page never returns); removing idle kill (memory growth). 
 - **Impact:** No single render can hold the slot beyond the cap; teardown no longer produces SIGSEGV in logs.
+
+## 2026-12-11 — Main-content scoring walks each node once
+
+- **Context:** The singleton accepted TCP on `127.0.0.1:8107` and returned no HTTP bytes. After Browsh logged `release`, `extractMainHtml` called Cheerio `.text().trim()` and `.find("[lang]")` on every `div` / `section` / `p`. On a nested DOM that is quadratic, and it runs on the same thread that accepts `/health` and `/mcp`. A deadline timer cannot fire while that loop owns the thread. 800 nested elements measured about 2.9s inside the published image, which reaches hours near 50k elements.
+- **Decision:** Memoize descendant text length and language sets so each node is measured once. Remember the winning element and serialize it once. If the walk still exceeds two seconds, log and return `<body>` rather than keep the accept queue growing.
+- **Consequences:** The multilingual ranking contract is unchanged for pages that finish inside the budget. A pathological DOM costs one linear walk, and the HTTP server stays able to accept the next request.
+- **Rollback:** Restore the per-element `.text()` / `.find("[lang]")` loop. The nested-DOM time test is the signal that the quadratic walk has returned.

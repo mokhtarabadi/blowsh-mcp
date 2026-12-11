@@ -39,6 +39,151 @@ function stripNoise($: CheerioAPI): void {
 }
 
 /**
+ * Hard stop for the density walk. The walk is linear, so ordinary pages
+ * finish in milliseconds. If a future edit makes it quadratic again, this
+ * bound returns `<body>` instead of freezing the HTTP accept loop. Deadlines
+ * cannot fire while synchronous scoring owns the main thread.
+ */
+const DENSITY_BUDGET_MS = 2_000;
+
+/** Same bonus the old per-element scorer added when the language matched. */
+const LANG_MATCH_BONUS = 10_000;
+
+/**
+ * Trimmed length of a concatenated string, stored so parent nodes can reuse
+ * their children's counts. `lead` / `trail` are the whitespace `String#trim`
+ * would drop. An all-whitespace span sets both to `raw`.
+ */
+interface TextSpan {
+  raw: number;
+  lead: number;
+  trail: number;
+}
+
+const EMPTY_SPAN: TextSpan = { raw: 0, lead: 0, trail: 0 };
+
+interface DomNode {
+  type?: string;
+  data?: string;
+  attribs?: Record<string, string | undefined>;
+  children?: DomNode[];
+  parent?: DomNode | null;
+}
+
+function domOf(el: Element): DomNode {
+  return el as unknown as DomNode;
+}
+
+function isElementNode(node: DomNode): boolean {
+  return node.type === "tag" || node.type === "script" || node.type === "style";
+}
+
+function spanOfString(value: string): TextSpan {
+  if (value.length === 0) return EMPTY_SPAN;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return { raw: value.length, lead: value.length, trail: value.length };
+  const lead = value.indexOf(trimmed);
+  const trail = value.length - lead - trimmed.length;
+  return { raw: value.length, lead, trail };
+}
+
+function concatSpan(left: TextSpan, right: TextSpan): TextSpan {
+  if (left.raw === 0) return right;
+  if (right.raw === 0) return left;
+  const leftBlank = left.lead === left.raw;
+  const rightBlank = right.lead === right.raw;
+  return {
+    raw: left.raw + right.raw,
+    lead: leftBlank ? left.raw + right.lead : left.lead,
+    trail: rightBlank ? right.raw + left.trail : right.trail,
+  };
+}
+
+function trimmedLength(span: TextSpan): number {
+  if (span.lead + span.trail >= span.raw) return 0;
+  return span.raw - span.lead - span.trail;
+}
+
+/**
+ * Descendant text of `node`, memoized. Each node is measured once, so a chain
+ * of nested divs costs O(n) instead of one full `.text().trim()` per ancestor.
+ */
+function textSpan(node: DomNode, memo: Map<DomNode, TextSpan>): TextSpan {
+  if (node.type === "text" || node.type === "cdata") return spanOfString(node.data ?? "");
+  const cached = memo.get(node);
+  if (cached) return cached;
+  let acc = EMPTY_SPAN;
+  for (const child of node.children ?? []) {
+    if (child.type === "text" || child.type === "cdata" || isElementNode(child)) {
+      acc = concatSpan(acc, textSpan(child, memo));
+    }
+  }
+  memo.set(node, acc);
+  return acc;
+}
+
+function primaryLang(raw: string | undefined): string {
+  return (raw ?? "").split(/[-_]/)[0]?.toLowerCase() ?? "";
+}
+
+function ownLang(node: DomNode): string {
+  return primaryLang(node.attribs?.lang);
+}
+
+/** Languages declared on descendants, not on the node itself. */
+function descendantLangs(node: DomNode, memo: Map<DomNode, Set<string>>): Set<string> {
+  const cached = memo.get(node);
+  if (cached) return cached;
+  const langs = new Set<string>();
+  for (const child of node.children ?? []) {
+    if (!isElementNode(child)) continue;
+    const own = ownLang(child);
+    if (own) langs.add(own);
+    for (const lang of descendantLangs(child, memo)) langs.add(lang);
+  }
+  memo.set(node, langs);
+  return langs;
+}
+
+/** Nearest explicit `lang`, including the node's own attribute. Empty when none. */
+function closestLang(node: DomNode, memo: Map<DomNode, string>): string {
+  const cached = memo.get(node);
+  if (cached !== undefined) return cached;
+  const own = ownLang(node);
+  if (own) {
+    memo.set(node, own);
+    return own;
+  }
+  const parent = node.parent;
+  if (!parent || parent.type === "root") {
+    memo.set(node, "");
+    return "";
+  }
+  const value = closestLang(parent, memo);
+  memo.set(node, value);
+  return value;
+}
+
+/**
+ * Language bonus matching the previous per-element rules: mixed descendant
+ * langs score 0, one descendant lang stands in for an untagged container, and
+ * an untagged monolingual tree receives the match bonus so length still ranks.
+ */
+function languageBonus(
+  node: DomNode,
+  pageLang: string,
+  descMemo: Map<DomNode, Set<string>>,
+  closeMemo: Map<DomNode, string>
+): number {
+  const desc = descendantLangs(node, descMemo);
+  if (desc.size > 1) return 0;
+  const sole = desc.size === 1 ? ([...desc][0] ?? "") : "";
+  const own = closestLang(node, closeMemo) || sole;
+  if (!own) return LANG_MATCH_BONUS;
+  return own === pageLang ? LANG_MATCH_BONUS : 0;
+}
+
+/**
  * Readability-style main-content extraction: prefers <main>, falls back to
  * <article>, then the largest text-density block, finally <body>.
  * Always strips nav/footer/header/aside/scripts/style.
@@ -46,29 +191,18 @@ function stripNoise($: CheerioAPI): void {
  * (or inherit it) score a bonus, so a multi-lang page yields the page-language
  * paragraph instead of whichever paragraph is longest. Monolingual pages are
  * unaffected (uniform bonus preserves length ranking, first wins ties).
+ *
+ * The density scan used to call Cheerio `.text().trim()` and `.find("[lang]")`
+ * on every `div` / `section` / `p`. On a nested DOM that is quadratic, and it
+ * runs on the HTTP thread after Browsh has already released the render slot,
+ * so a large page stopped `/health` and `/mcp` from being accepted. Scoring
+ * now walks each node once. The winning element is serialized once, at the end.
  */
 export function extractMainHtml(html: string): string {
   const $ = load(html);
   stripNoise($);
 
-  const pageLang = (($("html").attr("lang") || "en").split(/[-_]/)[0] ?? "en").toLowerCase();
-  const langOf = (lang: string | undefined): string => (lang ?? "").split(/[-_]/)[0]?.toLowerCase() ?? "";
-  const langBonus = (el: Element): number => {
-    // Mixed-language container check first: descendants carrying different
-    // explicit langs mean no single language wins — even when the container
-    // itself is untagged (no ancestor `lang` to inherit).
-    let langs = new Set<string>();
-    $(el).find("[lang]").each((_, desc) => {
-      const sub = langOf($(desc).attr("lang"));
-      if (sub) langs.add(sub);
-    });
-    if (langs.size > 1) return 0;
-    // Single descendant language stands in for an untagged container's own.
-    const sole = langs.size === 1 ? [...langs][0] ?? "" : "";
-    const own = langOf($(el).closest("[lang]").attr("lang")) || sole;
-    if (!own) return 10_000;
-    return own === pageLang ? 10_000 : 0;
-  };
+  const pageLang = primaryLang($("html").attr("lang") || "en");
 
   const candidates: string[] = ["main", "article", '[role="main"]', '[id="content"]', '[id="main"]', '[class*="content"]'];
   for (const sel of candidates) {
@@ -79,24 +213,33 @@ export function extractMainHtml(html: string): string {
     }
   }
 
-  let best = "";
+  const textMemo = new Map<DomNode, TextSpan>();
+  const descMemo = new Map<DomNode, Set<string>>();
+  const closeMemo = new Map<DomNode, string>();
+  const started = Date.now();
   let bestScore = 0;
   let bestLen = 0;
   let bestMatched = false;
-  $("div, section, p").each((_, el) => {
-    const textLen = $(el).text().trim().length;
-    const bonus = langBonus(el);
+  let bestEl: Element | null = null;
+  for (const el of $("div, section, p").toArray()) {
+    if (Date.now() - started > DENSITY_BUDGET_MS) {
+      console.error(`[extract] density scan exceeded ${DENSITY_BUDGET_MS}ms; falling back to body`);
+      return $("body").html() ?? "";
+    }
+    const node = domOf(el);
+    const textLen = trimmedLength(textSpan(node, textMemo));
+    const bonus = languageBonus(node, pageLang, descMemo, closeMemo);
     const score = textLen + bonus;
     if (score > bestScore) {
       bestScore = score;
       bestLen = textLen;
       bestMatched = bonus > 0;
-      best = $(el).html() ?? "";
+      bestEl = el;
     }
-  });
+  }
   // Raw-length gate preserves old behavior; a language-matched block is a
   // confident pick at the lower candidate threshold instead of body fallback.
-  if (bestLen > 100 || (bestMatched && bestLen > 50)) return best;
+  if (bestEl && (bestLen > 100 || (bestMatched && bestLen > 50))) return $(bestEl).html() ?? "";
 
   return $("body").html() ?? "";
 }

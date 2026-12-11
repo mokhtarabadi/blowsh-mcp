@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [2.10.3] - 2026-12-11
+
+### Fixed
+
+- `src/extract.ts`: main-content scoring no longer calls Cheerio `.text().trim()` and `.find("[lang]")` on every `div` / `section` / `p`. That walk is quadratic on a nested DOM and it runs on the HTTP thread after the browser slot is released, so a large page stopped `GET /health` and `POST /mcp` from being accepted. Each node is measured once, the winner is serialized once, and a walk that exceeds two seconds logs and returns `<body>` instead of holding the accept loop. Ranking behavior is unchanged: page-language paragraphs still beat mixed wrappers, and monolingual pages still rank by length with first-wins ties. Regression coverage in `tests/event-loop-density-tests.ts` (2000 nested elements under one second) and `tests/multilingual-relevance-guard-regression.ts`.
+
 ## [2.10.2] - 2026-12-03
 
 ### Fixed

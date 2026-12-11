@@ -11,7 +11,7 @@ All runtime code for the blowsh-mcp MCP server (TypeScript 7 strict, NodeNext ES
 | `cache.ts` | TTL in-memory render cache |
 | `deadline.ts` | Pause-aware `DeadlineBudget` (work budget + queue-wait pause + backstop) and the bounded cheap-fallback slice |
 | `version.ts` | Single `VERSION` / `USER_AGENT` literal, tied to `package.json` by a drift test |
-| `extract.ts` | Main-content extraction, selector/toc/section/focus/must_contain/stitch, chrome-only detection |
+| `extract.ts` | Main-content extraction, selector/toc/section/focus/must_contain/stitch, chrome-only detection. Density scoring walks each node once and returns `<body>` if the walk exceeds two seconds, so a large DOM cannot stop the HTTP server from accepting. |
 | `errors.ts` | `FetchError` + message formatting (never return error strings as success) |
 | `guard.ts` | Bot-guard detection + per-host verdict cache + fetch logging |
 | `proxyConfig.ts` | Resolve `PROXY_*` env, seed axios proxy env, write Firefox `user.js` into the redirected profile |
